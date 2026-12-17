@@ -220,17 +220,30 @@ body {
   border-radius: 50%;
 }
 
-/* Hero Section */
+/* Hero Section - Asymmetric Studio Split so 3D Sculpture has dedicated stage without colliding with text */
 .hero {
   min-height: calc(100vh - 58px);
   max-width: 1120px;
   margin: 0 auto;
-  padding: 72px 24px 96px;
+  padding: 56px 24px 80px;
+  display: grid;
+  grid-template-columns: 1.12fr 0.88fr;
+  align-items: center;
+  gap: 32px;
+}
+
+.hero-copy {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
+  align-items: flex-start;
+  text-align: left;
+  position: relative;
+  z-index: 2;
+}
+
+.hero-stage-spacer {
+  min-height: 440px;
+  pointer-events: none;
 }
 
 .hero-eyebrow {
@@ -245,16 +258,15 @@ body {
   border: 1px solid var(--border-hairline);
   backdrop-filter: blur(16px);
   color: var(--accent);
-  margin-bottom: 24px;
+  margin-bottom: 22px;
 }
 
 .hero-title {
   margin: 0;
-  font-size: clamp(40px, 6.4vw, 72px);
+  font-size: clamp(38px, 5.2vw, 64px);
   font-weight: 700;
-  line-height: 1.08;
+  line-height: 1.1;
   letter-spacing: -0.035em;
-  max-width: 840px;
 }
 
 .hero-gradient {
@@ -265,27 +277,27 @@ body {
 }
 
 .hero-sub {
-  margin: 22px 0 36px;
-  font-size: clamp(16px, 2vw, 20px);
+  margin: 20px 0 32px;
+  font-size: clamp(15.5px, 1.7vw, 18.5px);
   color: var(--text-secondary);
-  max-width: 660px;
-  line-height: 1.6;
+  max-width: 560px;
+  line-height: 1.65;
 }
 
 .hero-cta {
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 12px;
 }
 
 .hero-metrics {
-  margin-top: 56px;
+  margin-top: 40px;
   display: grid;
-  grid-template-columns: repeat(3, minmax(150px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(3, minmax(130px, 1fr));
+  gap: 12px;
   width: 100%;
-  max-width: 680px;
+  max-width: 540px;
 }
 
 .metric-chip {
@@ -400,6 +412,8 @@ body {
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -583,6 +597,20 @@ body {
 @media (max-width: 900px) {
   .nav-links {
     display: none;
+  }
+  .hero {
+    grid-template-columns: 1fr;
+    padding-top: 40px;
+  }
+  .hero-copy {
+    align-items: center;
+    text-align: center;
+  }
+  .hero-cta {
+    justify-content: center;
+  }
+  .hero-stage-spacer {
+    min-height: 260px;
   }
   .split-grid {
     grid-template-columns: 1fr;

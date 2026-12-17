@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 
 export type StageAccent = "scheme" | "scene" | "override";
 
@@ -7,24 +8,6 @@ interface ThreeSoundStageProps {
   theme: "dark" | "light";
   accentMode: StageAccent;
   energyPulse: number;
-}
-
-function createParticleTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement("canvas");
-  canvas.width = 64;
-  canvas.height = 64;
-  const ctx = canvas.getContext("2d");
-  if (ctx) {
-    const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
-    grad.addColorStop(0, "rgba(255,255,255,1)");
-    grad.addColorStop(0.35, "rgba(255,255,255,0.75)");
-    grad.addColorStop(1, "rgba(255,255,255,0)");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 64, 64);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.needsUpdate = true;
-  return tex;
 }
 
 function lerp(a: number, b: number, t: number): number {
@@ -36,17 +19,20 @@ interface Keyframe {
   x: number;
   y: number;
   z: number;
+  scale: number;
   rotX: number;
   rotZ: number;
-  spread: number;
 }
 
+// Hero puts the sculpture front-and-center on the right (`x: 1.78`) with dedicated open space;
+// as the user scrolls, it recedes smoothly into the upper-right periphery without crossing center text,
+// while the full-viewport GLSL acoustic wave provides continuous parallax depth across all sections.
 const KEYFRAMES: Keyframe[] = [
-  { t: 0.0, x: 0.0, y: 0.15, z: 6.2, rotX: 0.36, rotZ: 0.08, spread: 1.0 },
-  { t: 0.25, x: -1.75, y: 0.05, z: 5.8, rotX: 0.55, rotZ: -0.25, spread: 1.15 },
-  { t: 0.52, x: 1.75, y: -0.05, z: 5.7, rotX: 0.72, rotZ: 0.32, spread: 1.25 },
-  { t: 0.78, x: 0.0, y: 0.1, z: 7.2, rotX: 0.22, rotZ: -0.1, spread: 0.85 },
-  { t: 1.0, x: 0.0, y: -0.1, z: 5.4, rotX: 0.42, rotZ: 0.05, spread: 1.1 },
+  { t: 0.0, x: 1.78, y: 0.05, z: 5.4, scale: 1.0, rotX: 0.25, rotZ: 0.12 },
+  { t: 0.25, x: 3.9, y: 2.1, z: 10.8, scale: 0.42, rotX: 0.42, rotZ: 0.18 },
+  { t: 0.55, x: 4.35, y: 2.38, z: 11.4, scale: 0.36, rotX: 0.52, rotZ: 0.22 },
+  { t: 0.8, x: 4.1, y: 2.25, z: 11.2, scale: 0.38, rotX: 0.34, rotZ: 0.12 },
+  { t: 1.0, x: 0.0, y: 2.15, z: 9.4, scale: 0.52, rotX: 0.3, rotZ: 0.04 },
 ];
 
 function sampleKeyframes(progress: number): Keyframe {
@@ -56,21 +42,62 @@ function sampleKeyframes(progress: number): Keyframe {
     const b = KEYFRAMES[i + 1];
     if (p >= a.t && p <= b.t) {
       const local = (p - a.t) / Math.max(0.0001, b.t - a.t);
-      // Smoothstep easing for cinematic camera choreography.
       const s = local * local * (3 - 2 * local);
       return {
         t: p,
         x: lerp(a.x, b.x, s),
         y: lerp(a.y, b.y, s),
         z: lerp(a.z, b.z, s),
+        scale: lerp(a.scale, b.scale, s),
         rotX: lerp(a.rotX, b.rotX, s),
         rotZ: lerp(a.rotZ, b.rotZ, s),
-        spread: lerp(a.spread, b.spread, s),
       };
     }
   }
   return KEYFRAMES[KEYFRAMES.length - 1];
 }
+
+const WAVE_VERTEX_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uScroll;
+  uniform float uPulse;
+  uniform vec2 uPointer;
+  varying float vElevation;
+  varying vec2 vUv;
+
+  void main() {
+    vUv = uv;
+    vec3 pos = position;
+    float d = length(pos.xy - uPointer * 2.5);
+    float wave1 = sin(pos.x * 0.55 + uTime * 1.05 + uScroll * 4.0) * 0.42;
+    float wave2 = cos(pos.y * 0.8 - uTime * 0.85 + pos.x * 0.25) * 0.28;
+    float ripple = sin(d * 2.2 - uTime * 2.6) * (0.14 + uPulse * 0.28) * exp(-d * 0.22);
+    float elev = wave1 + wave2 + ripple;
+    pos.z += elev;
+    vElevation = elev;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  }
+`;
+
+const WAVE_FRAGMENT_SHADER = /* glsl */ `
+  uniform vec3 uColorA;
+  uniform vec3 uColorB;
+  uniform float uOpacity;
+  varying float vElevation;
+  varying vec2 vUv;
+
+  void main() {
+    // Soft contour lines along elevation for a refined Apple-style acoustic mesh look
+    float contour = abs(fract(vElevation * 4.5) - 0.5);
+    float line = smoothstep(0.08, 0.0, contour) * 0.55;
+    float edgeFadeX = smoothstep(0.0, 0.22, vUv.x) * smoothstep(1.0, 0.78, vUv.x);
+    float edgeFadeY = smoothstep(0.0, 0.28, vUv.y) * smoothstep(1.0, 0.72, vUv.y);
+    float mask = edgeFadeX * edgeFadeY;
+    vec3 col = mix(uColorA, uColorB, clamp(vElevation * 0.75 + 0.5, 0.0, 1.0));
+    float alpha = (0.14 + line * 0.65) * mask * uOpacity;
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
 
 export function ThreeSoundStage({ theme, accentMode, energyPulse }: ThreeSoundStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -95,166 +122,127 @@ export function ThreeSoundStage({ theme, accentMode, energyPulse }: ThreeSoundSt
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
+    renderer.toneMappingExposure = 1.08;
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
+
+    // Real studio softbox reflections via PMREM + RoomEnvironment (eliminates flat plastic look)
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const envTarget = pmrem.fromScene(roomEnv, 0.04);
+    scene.environment = envTarget.texture;
+    roomEnv.dispose();
+
     const camera = new THREE.PerspectiveCamera(
-      45,
+      42,
       container.clientWidth / Math.max(1, container.clientHeight),
       0.1,
       60
     );
-    camera.position.set(0, 0, 6.2);
+    camera.position.set(0, 0, 5.5);
 
-    // Lighting
-    const ambient = new THREE.AmbientLight(0xffffff, 0.85);
-    scene.add(ambient);
-
-    const keyLight = new THREE.PointLight(0x0a84ff, 18, 25);
-    keyLight.position.set(3.2, 3.4, 4.2);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
+    keyLight.position.set(4, 5, 5);
     scene.add(keyLight);
 
-    const rimLight = new THREE.PointLight(0x5e5ce6, 14, 25);
-    rimLight.position.set(-4.0, -2.5, 2.5);
+    const accentLight = new THREE.PointLight(0x0a84ff, 12, 22);
+    accentLight.position.set(2.5, 1.8, 3.2);
+    scene.add(accentLight);
+
+    const rimLight = new THREE.PointLight(0x5e5ce6, 9, 22);
+    rimLight.position.set(-3.5, -2.0, 2.5);
     scene.add(rimLight);
 
-    const topSpot = new THREE.DirectionalLight(0xffffff, 1.3);
-    topSpot.position.set(0, 5, 4);
-    scene.add(topSpot);
+    // 1. Deep Background GLSL Acoustic Silk Wave Surface
+    const waveGeo = new THREE.PlaneGeometry(22, 11, 140, 64);
+    const waveUniforms = {
+      uTime: { value: 0 },
+      uScroll: { value: 0 },
+      uPulse: { value: 0 },
+      uPointer: { value: new THREE.Vector2(0, 0) },
+      uColorA: { value: new THREE.Color(0x0a84ff) },
+      uColorB: { value: new THREE.Color(0x5e5ce6) },
+      uOpacity: { value: 0.75 },
+    };
+    const waveMat = new THREE.ShaderMaterial({
+      vertexShader: WAVE_VERTEX_SHADER,
+      fragmentShader: WAVE_FRAGMENT_SHADER,
+      uniforms: waveUniforms,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const waveMesh = new THREE.Mesh(waveGeo, waveMat);
+    waveMesh.position.set(0, -1.7, -3.0);
+    waveMesh.rotation.x = -1.12;
+    scene.add(waveMesh);
 
-    // Center 3D Audio Stage Rig
+    // 2. Studio Acoustic Sculpture Rig
     const rig = new THREE.Group();
     scene.add(rig);
 
-    // Inner acoustic orb + wireframe shell
-    const orbGeo = new THREE.IcosahedronGeometry(0.72, 3);
-    const orbMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0a84ff,
-      emissive: 0x0040a0,
-      emissiveIntensity: 0.45,
+    // Sculpted harmonic Möbius-like continuous TorusKnot (ultra-smooth 240x48 segments)
+    const knotGeo = new THREE.TorusKnotGeometry(0.84, 0.21, 240, 48, 2, 3);
+    const knotMat = new THREE.MeshPhysicalMaterial({
+      color: 0xe6ecf5,
+      metalness: 0.85,
       roughness: 0.14,
-      metalness: 0.65,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.1,
-      transparent: true,
-      opacity: 0.92,
+      clearcoatRoughness: 0.08,
+      envMapIntensity: 1.35,
     });
-    const orb = new THREE.Mesh(orbGeo, orbMat);
-    rig.add(orb);
+    const knot = new THREE.Mesh(knotGeo, knotMat);
+    rig.add(knot);
 
-    const shellGeo = new THREE.IcosahedronGeometry(0.95, 2);
-    const shellMat = new THREE.MeshBasicMaterial({
-      color: 0x64d2ff,
-      wireframe: true,
-      transparent: true,
-      opacity: 0.22,
-    });
-    const shell = new THREE.Mesh(shellGeo, shellMat);
-    rig.add(shell);
-
-    // Precision concentric gimbal rings
-    const ringMat1 = new THREE.MeshStandardMaterial({
-      color: 0xd0e4ff,
+    // Translucent frosted glass core inside the knot
+    const coreGeo = new THREE.SphereGeometry(0.46, 48, 48);
+    const coreMat = new THREE.MeshPhysicalMaterial({
+      color: 0x0a84ff,
       emissive: 0x0a84ff,
-      emissiveIntensity: 0.3,
-      metalness: 0.88,
-      roughness: 0.18,
+      emissiveIntensity: 0.35,
+      metalness: 0.15,
+      roughness: 0.08,
+      clearcoat: 1.0,
+      transparent: true,
+      opacity: 0.82,
     });
-    const ring1 = new THREE.Mesh(new THREE.TorusGeometry(1.38, 0.022, 20, 120), ringMat1);
-    ring1.rotation.x = Math.PI * 0.42;
+    const core = new THREE.Mesh(coreGeo, coreMat);
+    rig.add(core);
+
+    // Sleek brushed titanium orbital rings
+    const ringMat = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      metalness: 0.92,
+      roughness: 0.16,
+      envMapIntensity: 1.2,
+    });
+    const ring1 = new THREE.Mesh(new THREE.TorusGeometry(1.52, 0.014, 24, 160), ringMat);
+    ring1.rotation.x = Math.PI * 0.44;
     rig.add(ring1);
 
-    const ringMat2 = new THREE.MeshStandardMaterial({
-      color: 0xa8c8ff,
-      emissive: 0x5e5ce6,
-      emissiveIntensity: 0.25,
-      metalness: 0.82,
-      roughness: 0.24,
-    });
-    const ring2 = new THREE.Mesh(new THREE.TorusGeometry(1.76, 0.016, 16, 120), ringMat2);
-    ring2.rotation.y = Math.PI * 0.28;
-    ring2.rotation.x = -Math.PI * 0.3;
+    const ring2 = new THREE.Mesh(new THREE.TorusGeometry(1.78, 0.009, 24, 160), ringMat);
+    ring2.rotation.y = Math.PI * 0.32;
+    ring2.rotation.x = -Math.PI * 0.28;
     rig.add(ring2);
 
-    const ringMat3 = new THREE.MeshBasicMaterial({
-      color: 0x0a84ff,
-      transparent: true,
-      opacity: 0.28,
-    });
-    const ring3 = new THREE.Mesh(new THREE.TorusGeometry(2.15, 0.008, 12, 120), ringMat3);
-    ring3.rotation.x = Math.PI * 0.5;
-    rig.add(ring3);
-
-    // Two orbiting endpoint nodes (Speaker + Headset metaphor)
-    const nodeGeo = new THREE.SphereGeometry(0.085, 24, 24);
-    const nodeMatA = new THREE.MeshStandardMaterial({
-      color: 0x30d158,
-      emissive: 0x30d158,
-      emissiveIntensity: 0.85,
-      roughness: 0.2,
-    });
-    const nodeA = new THREE.Mesh(nodeGeo, nodeMatA);
-    rig.add(nodeA);
-
-    const nodeMatB = new THREE.MeshStandardMaterial({
+    // 28 smooth rounded sound capsules (Apple pill geometry, not sharp rectangular sticks)
+    const CAPSULE_COUNT = 28;
+    const capGeo = new THREE.CapsuleGeometry(0.022, 0.15, 8, 16);
+    const capMat = new THREE.MeshPhysicalMaterial({
       color: 0x64d2ff,
       emissive: 0x0a84ff,
-      emissiveIntensity: 0.75,
-      roughness: 0.2,
-    });
-    const nodeB = new THREE.Mesh(nodeGeo, nodeMatB);
-    rig.add(nodeB);
-
-    // 48 Radial 3D Sound Spectrum Bars in a single InstancedMesh draw call
-    const BAR_COUNT = 48;
-    const barGeo = new THREE.BoxGeometry(0.042, 0.34, 0.042);
-    const barMat = new THREE.MeshStandardMaterial({
-      color: 0x5ac8fa,
-      emissive: 0x0a84ff,
-      emissiveIntensity: 0.55,
-      metalness: 0.5,
-      roughness: 0.25,
+      emissiveIntensity: 0.35,
+      metalness: 0.4,
+      roughness: 0.18,
+      clearcoat: 0.9,
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.9,
     });
-    const spectrum = new THREE.InstancedMesh(barGeo, barMat, BAR_COUNT);
-    rig.add(spectrum);
+    const capsules = new THREE.InstancedMesh(capGeo, capMat, CAPSULE_COUNT);
+    rig.add(capsules);
     const dummy = new THREE.Object3D();
 
-    // 1,200 Spatial Sound Particles
-    const PARTICLE_COUNT = 1200;
-    const positions = new Float32Array(PARTICLE_COUNT * 3);
-    const basePositions = new Float32Array(PARTICLE_COUNT * 3);
-    for (let i = 0; i < PARTICLE_COUNT; i++) {
-      const angle = (i / PARTICLE_COUNT) * Math.PI * 16;
-      const radius = 2.2 + (i % 7) * 0.48 + Math.sin(i * 0.3) * 0.35;
-      const x = Math.cos(angle) * radius;
-      const y = ((i / PARTICLE_COUNT) - 0.5) * 7.5;
-      const z = Math.sin(angle) * radius * 0.65 - 0.6;
-      positions[i * 3] = x;
-      positions[i * 3 + 1] = y;
-      positions[i * 3 + 2] = z;
-      basePositions[i * 3] = x;
-      basePositions[i * 3 + 1] = y;
-      basePositions[i * 3 + 2] = z;
-    }
-    const particleGeo = new THREE.BufferGeometry();
-    particleGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    const particleTex = createParticleTexture();
-    const particleMat = new THREE.PointsMaterial({
-      size: 0.075,
-      map: particleTex,
-      color: 0x64d2ff,
-      transparent: true,
-      opacity: 0.65,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    const particles = new THREE.Points(particleGeo, particleMat);
-    scene.add(particles);
-
-    // Interactive state
     let targetScroll = 0;
     let smoothScroll = 0;
     let pointerX = 0;
@@ -293,6 +281,7 @@ export function ThreeSoundStage({ theme, accentMode, energyPulse }: ThreeSoundSt
 
     const accentColor = new THREE.Color(0x0a84ff);
     const targetAccent = new THREE.Color(0x0a84ff);
+    const secondaryColor = new THREE.Color(0x5e5ce6);
     const clock = new THREE.Clock();
     let rafId = 0;
 
@@ -305,98 +294,92 @@ export function ThreeSoundStage({ theme, accentMode, energyPulse }: ThreeSoundSt
         lastPulseProp = curPulse;
         pulseBoost = 1.0;
       }
-      pulseBoost = lerp(pulseBoost, 0, 0.06);
+      pulseBoost = lerp(pulseBoost, 0, 0.055);
 
+      const isDark = curTheme === "dark";
       if (curMode === "scene") {
-        targetAccent.setHex(curTheme === "dark" ? 0x30d158 : 0x28a745);
+        targetAccent.setHex(isDark ? 0x30d158 : 0x248a3d);
+        secondaryColor.setHex(0x64d2ff);
       } else if (curMode === "override") {
-        targetAccent.setHex(curTheme === "dark" ? 0xff9f0a : 0xe08200);
+        targetAccent.setHex(isDark ? 0xff9f0a : 0xd97706);
+        secondaryColor.setHex(0xff375f);
       } else {
-        targetAccent.setHex(curTheme === "dark" ? 0x0a84ff : 0x0066e0);
+        targetAccent.setHex(isDark ? 0x0a84ff : 0x0071e3);
+        secondaryColor.setHex(0x5e5ce6);
       }
       accentColor.lerp(targetAccent, 0.08);
 
-      // Update theme-aware intensities and materials
-      const isDark = curTheme === "dark";
-      keyLight.color.copy(accentColor);
-      orbMat.color.copy(accentColor);
-      orbMat.emissive.copy(accentColor);
-      orbMat.emissiveIntensity = isDark ? 0.5 + pulseBoost * 0.6 : 0.25 + pulseBoost * 0.4;
-      barMat.emissive.copy(accentColor);
-      barMat.color.copy(accentColor).lerp(new THREE.Color(0xffffff), isDark ? 0.35 : 0.15);
-      ringMat1.emissive.copy(accentColor);
-      ringMat3.color.copy(accentColor);
-      particleMat.color.copy(accentColor).lerp(new THREE.Color(0xffffff), isDark ? 0.3 : 0.05);
-      particleMat.opacity = isDark ? 0.68 : 0.42;
-      particleMat.blending = isDark ? THREE.AdditiveBlending : THREE.NormalBlending;
-      shellMat.opacity = isDark ? 0.22 : 0.18;
+      // Adapt sculpture material cleanly between Light (Pearl Titanium) and Dark (Space Titanium)
+      knotMat.color.setHex(isDark ? 0x2c3242 : 0xe4e9f2);
+      knotMat.envMapIntensity = isDark ? 1.45 : 1.15;
+      ringMat.color.setHex(isDark ? 0x8e9bb0 : 0xbcc7d8);
+
+      coreMat.color.copy(accentColor);
+      coreMat.emissive.copy(accentColor);
+      coreMat.emissiveIntensity = (isDark ? 0.55 : 0.25) + pulseBoost * 0.65;
+
+      capMat.color.copy(accentColor).lerp(new THREE.Color(0xffffff), isDark ? 0.35 : 0.45);
+      capMat.emissive.copy(accentColor);
+      capMat.emissiveIntensity = (isDark ? 0.45 : 0.22) + pulseBoost * 0.55;
+
+      accentLight.color.copy(accentColor);
+      waveUniforms.uTime.value = elapsed;
+      waveUniforms.uScroll.value = smoothScroll;
+      waveUniforms.uPulse.value = pulseBoost;
+      waveUniforms.uPointer.value.set(smoothPointerX, -smoothPointerY);
+      waveUniforms.uColorA.value.copy(accentColor);
+      waveUniforms.uColorB.value.copy(secondaryColor);
+      waveUniforms.uOpacity.value = isDark ? 0.72 : 0.48;
 
       smoothScroll = lerp(smoothScroll, targetScroll, 0.075);
       smoothPointerX = lerp(smoothPointerX, pointerX, 0.06);
       smoothPointerY = lerp(smoothPointerY, pointerY, 0.06);
 
       const kf = sampleKeyframes(smoothScroll);
+      const isNarrow = window.innerWidth < 960;
 
-      // Responsive offset clamping for narrower screens
-      const mobileScale = window.innerWidth < 900 ? 0.35 : 1.0;
-      rig.position.x = kf.x * mobileScale + smoothPointerX * 0.25;
-      rig.position.y = kf.y - smoothPointerY * 0.18 + Math.sin(elapsed * 1.1) * 0.05;
+      // On narrow mobile screens, tuck the sculpture softly down/back behind hero spacing.
+      const targetX = isNarrow ? 0 : kf.x;
+      const targetY = isNarrow ? -0.95 : kf.y;
+      const targetScale = isNarrow ? kf.scale * 0.68 : kf.scale;
+
+      rig.position.x = targetX + smoothPointerX * 0.18;
+      rig.position.y = targetY - smoothPointerY * 0.14 + Math.sin(elapsed * 1.1) * 0.05;
+      rig.scale.setScalar(targetScale);
+
       camera.position.z = kf.z;
-      camera.position.x = smoothPointerX * 0.22;
-      camera.position.y = -smoothPointerY * 0.14;
-      camera.lookAt(rig.position.x * 0.25, rig.position.y * 0.25, 0);
+      camera.position.x = smoothPointerX * 0.15;
+      camera.position.y = -smoothPointerY * 0.1;
 
-      rig.rotation.x = kf.rotX + smoothPointerY * 0.16;
-      rig.rotation.z = kf.rotZ - smoothPointerX * 0.14;
-      rig.rotation.y = elapsed * 0.18 + smoothScroll * Math.PI * 1.4;
+      rig.rotation.x = kf.rotX + smoothPointerY * 0.14;
+      rig.rotation.z = kf.rotZ - smoothPointerX * 0.12;
+      rig.rotation.y = elapsed * 0.2 + smoothScroll * Math.PI * 1.25;
 
-      const orbPulse = 1 + Math.sin(elapsed * 2.4) * 0.035 + pulseBoost * 0.14;
-      orb.scale.setScalar(orbPulse);
-      shell.rotation.y = -elapsed * 0.24;
-      shell.rotation.x = elapsed * 0.15;
+      knot.rotation.z = Math.sin(elapsed * 0.4) * 0.12;
+      core.scale.setScalar(1 + Math.sin(elapsed * 2.2) * 0.04 + pulseBoost * 0.16);
+      ring1.rotation.z = elapsed * 0.28;
+      ring2.rotation.z = -elapsed * 0.22;
 
-      ring1.rotation.z = elapsed * 0.35;
-      ring2.rotation.z = -elapsed * 0.28;
-      ring3.scale.setScalar(kf.spread * (1 + pulseBoost * 0.08));
-
-      // Orbiting speaker & headset satellites
-      const a1 = elapsed * 0.9;
-      nodeA.position.set(Math.cos(a1) * 1.76, Math.sin(a1) * 0.72, Math.sin(a1) * 1.55);
-      const a2 = -elapsed * 0.65 + Math.PI;
-      nodeB.position.set(Math.cos(a2) * 1.38, Math.sin(a2) * 1.1, Math.sin(a2) * 0.8);
-
-      // Update 48 radial frequency bars cleanly with zero allocations
-      const quietFactor = smoothScroll > 0.65 && smoothScroll < 0.88 ? 0.45 : 1.0;
-      for (let i = 0; i < BAR_COUNT; i++) {
-        const theta = (i / BAR_COUNT) * Math.PI * 2;
-        const r = 1.98 * kf.spread;
+      const calm = smoothScroll > 0.65 && smoothScroll < 0.88 ? 0.55 : 1.0;
+      for (let i = 0; i < CAPSULE_COUNT; i++) {
+        const theta = (i / CAPSULE_COUNT) * Math.PI * 2;
+        const r = 1.66;
         const wave =
-          Math.abs(Math.sin(elapsed * 3.1 + i * 0.45)) * 0.8 +
-          Math.abs(Math.cos(elapsed * 1.9 - i * 0.28)) * 0.55 +
-          pulseBoost * 1.35;
-        const h = (0.32 + wave * 1.35) * quietFactor;
-        dummy.position.set(Math.cos(theta) * r, 0, Math.sin(theta) * r);
+          Math.abs(Math.sin(elapsed * 2.6 + i * 0.55)) * 0.75 +
+          Math.abs(Math.cos(elapsed * 1.8 - i * 0.35)) * 0.45 +
+          pulseBoost * 1.25;
+        const scaleY = (0.55 + wave * 1.15) * calm;
+        dummy.position.set(
+          Math.cos(theta) * r,
+          Math.sin(elapsed * 1.6 + i * 0.4) * 0.08,
+          Math.sin(theta) * r
+        );
         dummy.rotation.set(0, -theta, 0);
-        dummy.scale.set(1, h, 1);
+        dummy.scale.set(1, scaleY, 1);
         dummy.updateMatrix();
-        spectrum.setMatrixAt(i, dummy.matrix);
+        capsules.setMatrixAt(i, dummy.matrix);
       }
-      spectrum.instanceMatrix.needsUpdate = true;
-
-      // Drift wave particles with scroll
-      const posAttr = particleGeo.getAttribute("position") as THREE.BufferAttribute;
-      const arr = posAttr.array as Float32Array;
-      for (let i = 0; i < PARTICLE_COUNT; i++) {
-        const idx = i * 3;
-        const bx = basePositions[idx];
-        const by = basePositions[idx + 1];
-        const bz = basePositions[idx + 2];
-        arr[idx] = bx + Math.sin(elapsed * 0.45 + by) * 0.14;
-        arr[idx + 1] = ((by + smoothScroll * 3.6 + 3.75) % 7.5) - 3.75;
-        arr[idx + 2] = bz + Math.cos(elapsed * 0.35 + bx) * 0.14;
-      }
-      posAttr.needsUpdate = true;
-      particles.rotation.y = smoothScroll * 0.9 + elapsed * 0.04;
+      capsules.instanceMatrix.needsUpdate = true;
 
       renderer.render(scene, camera);
     };
@@ -408,15 +391,17 @@ export function ThreeSoundStage({ theme, accentMode, energyPulse }: ThreeSoundSt
       window.removeEventListener("scroll", updateScrollTarget);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("resize", onResize);
-      particleTex.dispose();
-      orbGeo.dispose();
-      orbMat.dispose();
-      shellGeo.dispose();
-      shellMat.dispose();
-      barGeo.dispose();
-      barMat.dispose();
-      particleGeo.dispose();
-      particleMat.dispose();
+      envTarget.dispose();
+      pmrem.dispose();
+      waveGeo.dispose();
+      waveMat.dispose();
+      knotGeo.dispose();
+      knotMat.dispose();
+      coreGeo.dispose();
+      coreMat.dispose();
+      ringMat.dispose();
+      capGeo.dispose();
+      capMat.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

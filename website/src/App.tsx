@@ -106,18 +106,27 @@ export function App() {
 
   // Scroll parallax + IntersectionObserver reveals
   useEffect(() => {
-    const revealEls = document.querySelectorAll(".reveal");
+    const revealEls = Array.from(document.querySelectorAll<HTMLElement>(".reveal"));
+    const revealVisibleNow = () => {
+      const vh = window.innerHeight;
+      for (const el of revealEls) {
+        if (el.getBoundingClientRect().top < vh * 0.94) {
+          el.classList.add("visible");
+        }
+      }
+    };
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) {
+          if (entry.isIntersecting || entry.boundingClientRect.top < window.innerHeight) {
             entry.target.classList.add("visible");
           }
         }
       },
-      { threshold: 0.14 }
+      { threshold: 0.08 }
     );
     revealEls.forEach((el) => observer.observe(el));
+    revealVisibleNow();
 
     const parallaxEls = Array.from(
       document.querySelectorAll<HTMLElement>("[data-parallax]")
@@ -125,6 +134,7 @@ export function App() {
     let rafId = 0;
     const updateParallax = () => {
       rafId = 0;
+      revealVisibleNow();
       const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       setScrollPct((window.scrollY / maxScroll) * 100);
 
@@ -283,52 +293,56 @@ export function App() {
 
         {/* HERO */}
         <header id="top" className="hero">
-          <div className="hero-eyebrow parallax-layer" data-parallax="-0.06">
-            <Sparkles size={13} />
-            <span>Tauri v2 · Rust 原生驱动 · {release.tag} 现已发布</span>
+          <div className="hero-copy">
+            <div className="hero-eyebrow parallax-layer" data-parallax="-0.05">
+              <Sparkles size={13} />
+              <span>Tauri v2 · Rust 原生驱动 · {release.tag} 现已发布</span>
+            </div>
+
+            <h1 className="hero-title parallax-layer" data-parallax="-0.02">
+              多音频外设切换，
+              <br />
+              <span className="hero-gradient">本该如此无感而优雅。</span>
+            </h1>
+
+            <p className="hero-sub parallax-layer" data-parallax="0.02">
+              告别慢如蜗牛的脚本与繁琐的 Windows 声音设置。直连系统 Core Audio 与硬件
+              VID/PID，前后台智能仲裁游戏、会议与音箱耳机，托盘后台仅占 4 MB 私有内存。
+            </p>
+
+            <div className="hero-cta">
+              <a href={release.setupUrl} className="pill-btn primary large">
+                <Download size={17} />
+                下载 Windows 安装版 ({release.tag})
+              </a>
+              <a
+                href={REPO_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="pill-btn large"
+              >
+                <Github size={17} />
+                查看开源源码
+              </a>
+            </div>
+
+            <div className="hero-metrics parallax-layer" data-parallax="0.04">
+              <div className="metric-chip">
+                <div className="metric-val">4.08 MB</div>
+                <div className="metric-label">托盘后台私有内存</div>
+              </div>
+              <div className="metric-chip">
+                <div className="metric-val">0.00%</div>
+                <div className="metric-label">纯事件驱动待机 CPU</div>
+              </div>
+              <div className="metric-chip">
+                <div className="metric-val">&lt; 5 ms</div>
+                <div className="metric-label">原生 COM 切换响应</div>
+              </div>
+            </div>
           </div>
 
-          <h1 className="hero-title parallax-layer" data-parallax="-0.03">
-            多音频外设切换，
-            <br />
-            <span className="hero-gradient">本该如此无感而优雅。</span>
-          </h1>
-
-          <p className="hero-sub parallax-layer" data-parallax="0.02">
-            告别慢如蜗牛的脚本与繁琐的 Windows 声音设置。直连系统 Core Audio 与硬件
-            VID/PID，前后台智能仲裁游戏、会议与音箱耳机，托盘后台仅占 4 MB 私有内存。
-          </p>
-
-          <div className="hero-cta">
-            <a href={release.setupUrl} className="pill-btn primary large">
-              <Download size={17} />
-              下载 Windows 安装版 ({release.tag})
-            </a>
-            <a
-              href={REPO_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="pill-btn large"
-            >
-              <Github size={17} />
-              查看开源源码
-            </a>
-          </div>
-
-          <div className="hero-metrics parallax-layer" data-parallax="0.05">
-            <div className="metric-chip">
-              <div className="metric-val">4.08 MB</div>
-              <div className="metric-label">托盘后台私有内存</div>
-            </div>
-            <div className="metric-chip">
-              <div className="metric-val">0.00%</div>
-              <div className="metric-label">纯事件驱动待机 CPU</div>
-            </div>
-            <div className="metric-chip">
-              <div className="metric-val">&lt; 5 ms</div>
-              <div className="metric-label">原生 COM 切换响应</div>
-            </div>
-          </div>
+          <div className="hero-stage-spacer" aria-hidden="true" />
         </header>
 
         {/* CHAPTER 1: Native Enumeration & Highlight */}
@@ -669,7 +683,7 @@ export function App() {
             <p className="section-desc" style={{ maxWidth: 560, margin: "0 auto 28px" }}>
               由 GitHub Actions 自动构建并附上 SHA256 校验，提供安装版与单文件绿色便携版。
             </p>
-            <div className="hero-cta">
+            <div className="hero-cta" style={{ justifyContent: "center" }}>
               <a href={release.setupUrl} className="pill-btn primary large">
                 <Download size={17} />
                 下载 NSIS 安装包 (.exe)
