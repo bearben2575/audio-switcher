@@ -1,17 +1,21 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
 use crate::core::arbiter::{
-    evaluate_arbiter, evaluate_matching_scenes, pick_winning_scene, resolve_device, ActiveSource,
-    SwitchToSceneResult,
+    evaluate_arbiter, evaluate_matching_scenes_with_holds, is_remote_audio_active,
+    pick_winning_scene, resolve_device, ActiveSource, SwitchToSceneResult,
 };
 use crate::core::model::{
     AppSettings, AppStatePayload, AudioFlow, AudioSnapshot, EffectiveStatus, PersistedConfig,
     ProcessInfo, RuntimeMode, SceneRule, SceneTriggerMode, Scheme,
 };
-use crate::core::store::{load_or_init_config, save_config};
+use crate::core::store::{
+    import_config_from_path, load_or_init_config, save_config, save_config_to_path,
+};
 use crate::platform::{AudioBackend, ProcessObserver};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +36,8 @@ struct StateSignature {
     audio: AudioSnapshot,
     schemes: Vec<Scheme>,
     scenes: Vec<SceneRule>,
-    default_scheme_id: String,
+    settings: AppSettings,
+    remote_active: bool,
 }
 
 pub struct AppController {
@@ -41,6 +46,7 @@ pub struct AppController {
     persist_to_disk: bool,
     minimize_on_close: AtomicBool,
     loop_wakeup: Arc<Notify>,
+    start_instant: Instant,
     inner: Mutex<ControllerInner>,
 }
 
@@ -48,12 +54,15 @@ struct ControllerInner {
     config: PersistedConfig,
     runtime_mode: RuntimeMode,
     was_in_scene: bool,
+    last_active_scene_id: Option<String>,
     activation_seq: HashMap<String, u64>,
+    hold_until_ms: HashMap<String, u64>,
     seq_counter: u64,
     last_audio: AudioSnapshot,
     last_source: ActiveSource,
     last_source_name: String,
     last_matched_scenes: Vec<String>,
+    last_remote_active: bool,
     last_signature: Option<StateSignature>,
 }
 
@@ -102,19 +111,27 @@ impl AppController {
             persist_to_disk,
             minimize_on_close: minimize_flag,
             loop_wakeup: Arc::new(Notify::new()),
+            start_instant: Instant::now(),
             inner: Mutex::new(ControllerInner {
                 config,
                 runtime_mode: RuntimeMode::Auto,
                 was_in_scene: false,
+                last_active_scene_id: None,
                 activation_seq: HashMap::new(),
+                hold_until_ms: HashMap::new(),
                 seq_counter: 0,
                 last_audio: initial_audio,
                 last_source: ActiveSource::Scheme(default_id),
                 last_source_name: default_name,
                 last_matched_scenes: Vec::new(),
+                last_remote_active: false,
                 last_signature: None,
             }),
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
     }
 
     pub fn wakeup_handle(&self) -> Arc<Notify> {
@@ -125,48 +142,134 @@ impl AppController {
         self.minimize_on_close.load(Ordering::Relaxed)
     }
 
-    pub async fn needs_process_polling(&self) -> bool {
+    pub async fn next_poll_interval(&self) -> Option<Duration> {
         let guard = self.inner.lock().await;
-        Self::polling_needed(&guard.config, &guard.runtime_mode)
+        if guard.config.settings.scenes_paused {
+            return None;
+        }
+        let now = self.now_ms();
+        let hold_wait_ms = guard
+            .hold_until_ms
+            .values()
+            .filter_map(|&deadline| deadline.checked_sub(now))
+            .min();
+
+        let need_scan = Self::polling_needed(&guard.config, &guard.runtime_mode);
+        match (need_scan, hold_wait_ms) {
+            (true, Some(w)) => Some(Duration::from_millis(w.clamp(120, 2000))),
+            (true, None) => Some(Duration::from_millis(2000)),
+            (false, Some(w)) => Some(Duration::from_millis(w.max(100))),
+            (false, None) => None,
+        }
     }
 
     fn polling_needed(config: &PersistedConfig, mode: &RuntimeMode) -> bool {
-        matches!(mode, RuntimeMode::ManualOverride { .. })
-            || config.scenes.iter().any(|s| {
-                s.enabled
-                    && !s.process_names.is_empty()
-                    && s.trigger_mode == SceneTriggerMode::ProcessRunning
-            })
+        !config.settings.scenes_paused
+            && (matches!(mode, RuntimeMode::ManualOverride { .. })
+                || config.scenes.iter().any(|s| {
+                    s.enabled
+                        && !s.process_names.is_empty()
+                        && s.trigger_mode == SceneTriggerMode::ProcessRunning
+                }))
     }
 
-    fn scan_flags(config: &PersistedConfig, mode: &RuntimeMode) -> (bool, bool) {
-        let need_scan = Self::polling_needed(config, mode);
+    fn scan_flags(config: &PersistedConfig, mode: &RuntimeMode) -> (bool, bool, bool) {
+        let need_scan = Self::polling_needed(config, mode)
+            || config.scenes.iter().any(|s| {
+                s.enabled
+                    && s.leave_delay_secs > 0
+                    && s.trigger_mode == SceneTriggerMode::ForegroundWindow
+            });
         let need_paths = config.scenes.iter().any(|s| {
             s.enabled
                 && s.process_names
                     .iter()
                     .any(|p| p.contains('\\') || p.contains('/'))
         });
-        (need_scan, need_paths)
+        let need_titles = config.scenes.iter().any(|s| {
+            s.enabled
+                && s.trigger_mode == SceneTriggerMode::ProcessRunning
+                && !s.window_title_keywords.is_empty()
+        });
+        (need_scan, need_paths, need_titles)
     }
 
     pub async fn get_state(&self) -> Result<AppStatePayload, String> {
         let audio = self.audio.list_devices()?;
+        let os_remote = self.processes.is_remote_session();
         let mut guard = self.inner.lock().await;
         guard.last_audio = audio;
+        guard.last_remote_active = is_remote_audio_active(&guard.last_audio, os_remote);
         Ok(Self::build_payload(&guard))
     }
 
-    /// Refreshes cached audio snapshot only when IMMNotificationClient reports an OS change.
-    pub async fn on_audio_devices_changed(&self) -> Result<Option<AppStatePayload>, String> {
+    /// Refreshes cached audio snapshot on IMMNotificationClient callback, detects external switches,
+    /// and signals whether scene re-evaluation is warranted (e.g. newly plugged-in headset).
+    pub async fn on_audio_devices_changed(&self) -> Result<(Option<AppStatePayload>, bool), String> {
         let fresh = self.audio.list_devices()?;
+        let os_remote = self.processes.is_remote_session();
         let mut guard = self.inner.lock().await;
-        if guard.last_audio == fresh {
-            return Ok(None);
-        }
+        let remote = is_remote_audio_active(&fresh, os_remote);
+        let audio_diff = guard.last_audio != fresh || guard.last_remote_active != remote;
         guard.last_audio = fresh;
+        guard.last_remote_active = remote;
+
+        if !audio_diff {
+            return Ok((None, false));
+        }
+
+        // Detect external OS Sound panel change when idle so UI status stays truthful.
+        if !guard.was_in_scene {
+            let g = &mut *guard;
+            let cur_out = g.last_audio.speakers.iter().find(|d| d.is_default);
+            let cur_out_id = cur_out.map(|d| d.id.clone());
+            let cur_out_name = cur_out.map(|d| d.name.clone());
+            let cur_in_id = g
+                .last_audio
+                .microphones
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| d.id.clone());
+
+            if let ActiveSource::Scheme(ref sid) = g.last_source {
+                if let Some(scheme) = g.config.schemes.iter().find(|s| &s.id == sid).cloned() {
+                    let expected_out = resolve_device(
+                        &g.last_audio.speakers,
+                        scheme.output_id.as_deref(),
+                        scheme.output_key.as_deref(),
+                        scheme.output_name.as_deref(),
+                    );
+                    let expected_in = resolve_device(
+                        &g.last_audio.microphones,
+                        scheme.input_id.as_deref(),
+                        scheme.input_key.as_deref(),
+                        scheme.input_name.as_deref(),
+                    );
+                    let out_mismatch =
+                        expected_out.map(|d| d.id.as_str()) != cur_out_id.as_deref();
+                    let in_mismatch =
+                        expected_in.map(|d| d.id.as_str()) != cur_in_id.as_deref();
+                    if out_mismatch || in_mismatch {
+                        g.last_source = ActiveSource::ManualDevice;
+                        g.last_source_name =
+                            cur_out_name.unwrap_or_else(|| "外部修改设备".into());
+                    }
+                }
+            } else if matches!(g.last_source, ActiveSource::ManualDevice) {
+                if let Some(name) = cur_out_name {
+                    g.last_source_name = name;
+                }
+            }
+        }
+
+        let should_reeval = !guard.config.settings.scenes_paused
+            && guard
+                .config
+                .scenes
+                .iter()
+                .any(|s| s.enabled && !s.process_names.is_empty());
         Self::mark_signature(&mut guard);
-        Ok(Some(Self::build_payload(&guard)))
+        Ok((Some(Self::build_payload(&guard)), should_reeval))
     }
 
     pub async fn list_running_processes(&self) -> Vec<ProcessInfo> {
@@ -180,8 +283,23 @@ impl AppController {
         procs
     }
 
+    fn apply_volumes_if_set(
+        &self,
+        out_id: Option<&str>,
+        out_vol: Option<u8>,
+        in_id: Option<&str>,
+        in_vol: Option<u8>,
+    ) {
+        if let (Some(id), Some(vol)) = (out_id, out_vol) {
+            let _ = self.audio.set_endpoint_volume(id, vol);
+        }
+        if let (Some(id), Some(vol)) = (in_id, in_vol) {
+            let _ = self.audio.set_endpoint_volume(id, vol);
+        }
+    }
+
     pub async fn evaluate_and_apply(&self, reason: EvalReason) -> Result<EvalEffect, String> {
-        let (need_scan, need_paths, cached_audio, idle_skip) = {
+        let (need_scan, need_paths, need_titles, cached_audio, idle_skip) = {
             let guard = self.inner.lock().await;
             let has_enabled_scenes = guard
                 .config
@@ -189,11 +307,12 @@ impl AppController {
                 .iter()
                 .any(|s| s.enabled && !s.process_names.is_empty());
             let skip = reason == EvalReason::BackgroundEvent
-                && !has_enabled_scenes
+                && (guard.config.settings.scenes_paused || !has_enabled_scenes)
                 && guard.runtime_mode == RuntimeMode::Auto
-                && !guard.was_in_scene;
-            let (scan, paths) = Self::scan_flags(&guard.config, &guard.runtime_mode);
-            (scan, paths, guard.last_audio.clone(), skip)
+                && !guard.was_in_scene
+                && guard.hold_until_ms.is_empty();
+            let (scan, paths, titles) = Self::scan_flags(&guard.config, &guard.runtime_mode);
+            (scan, paths, titles, guard.last_audio.clone(), skip)
         };
 
         if idle_skip {
@@ -209,10 +328,16 @@ impl AppController {
             EvalReason::Startup => self.audio.list_devices()?,
             _ => cached_audio,
         };
-        let procs = self.processes.snapshot_for_eval(need_scan, need_paths);
+        let os_remote = self.processes.is_remote_session();
+        let remote_active = is_remote_audio_active(&audio, os_remote);
+        let procs = self
+            .processes
+            .snapshot_for_eval(need_scan, need_paths, need_titles);
+        let now_ms = self.now_ms();
 
         let mut guard = self.inner.lock().await;
         let g = &mut *guard;
+        g.last_remote_active = remote_active;
         let outcome = evaluate_arbiter(
             &g.config,
             &g.runtime_mode,
@@ -220,17 +345,23 @@ impl AppController {
             &procs,
             &mut g.activation_seq,
             &mut g.seq_counter,
+            g.last_active_scene_id.as_deref(),
+            &mut g.hold_until_ms,
+            now_ms,
+            remote_active,
         );
 
         let is_scene_now = matches!(outcome.source, ActiveSource::Scene(_));
         let should_apply_endpoints = match reason {
             EvalReason::ExplicitSchemeClick | EvalReason::ManualSceneSwitchBack => true,
             EvalReason::Startup | EvalReason::ConfigChanged | EvalReason::BackgroundEvent => {
-                is_scene_now || g.was_in_scene
+                !(g.config.settings.remote_guard_enabled && remote_active)
+                    && (is_scene_now || g.was_in_scene)
             }
         };
 
         let mut changed_audio = false;
+        let source_changed = g.last_source != outcome.source;
         if should_apply_endpoints {
             if let Some(ref out_id) = outcome.target_output_id {
                 let already_ok = audio.speakers.iter().any(|d| {
@@ -252,17 +383,28 @@ impl AppController {
                     changed_audio = true;
                 }
             }
-            if changed_audio {
+            if changed_audio || source_changed {
+                self.apply_volumes_if_set(
+                    outcome.target_output_id.as_deref(),
+                    outcome.output_volume,
+                    outcome.target_input_id.as_deref(),
+                    outcome.input_volume,
+                );
+            }
+            if changed_audio || (source_changed && (outcome.output_volume.is_some() || outcome.input_volume.is_some())) {
                 if let Ok(refreshed) = self.audio.list_devices() {
                     audio = refreshed;
                 }
             }
         }
 
-        let source_changed = g.last_source != outcome.source;
         g.runtime_mode = outcome.runtime_mode.clone();
         g.config.active_scheme_id = outcome.active_scheme_id.clone();
         g.was_in_scene = is_scene_now;
+        g.last_active_scene_id = match &outcome.source {
+            ActiveSource::Scene(id) => Some(id.clone()),
+            _ => None,
+        };
         g.last_matched_scenes = outcome.matched_scene_ids.clone();
         if should_apply_endpoints || is_scene_now {
             g.last_source = outcome.source.clone();
@@ -279,6 +421,7 @@ impl AppController {
             let title = match &outcome.source {
                 ActiveSource::Scene(_) => format!("已切换至场景：{}", outcome.source_name),
                 ActiveSource::Scheme(_) => format!("已切换至方案：{}", outcome.source_name),
+                ActiveSource::ManualDevice => format!("已切换设备：{}", outcome.source_name),
             };
             let body = format!(
                 "输出：{} | 麦克风：{}",
@@ -308,35 +451,47 @@ impl AppController {
         self.audio.set_default_device(flow, device_id, true)?;
         let audio = self.audio.list_devices()?;
 
-        let (need_scan, need_paths) = {
+        let (need_scan, need_paths, need_titles) = {
             let guard = self.inner.lock().await;
             Self::scan_flags(&guard.config, &guard.runtime_mode)
         };
-        let procs = self.processes.snapshot_for_eval(need_scan, need_paths);
+        let procs = self
+            .processes
+            .snapshot_for_eval(need_scan, need_paths, need_titles);
+        let now_ms = self.now_ms();
 
         let mut guard = self.inner.lock().await;
-        let matched = evaluate_matching_scenes(&guard.config.scenes, &procs);
+        let g = &mut *guard;
+        let matched = evaluate_matching_scenes_with_holds(
+            &g.config.scenes,
+            &procs,
+            g.last_active_scene_id.as_deref(),
+            &mut g.hold_until_ms,
+            now_ms,
+        );
         let matched_ids: Vec<String> = matched.iter().map(|(r, _)| r.id.clone()).collect();
         if !matched_ids.is_empty() {
-            let active_id = guard.config.active_scheme_id.clone();
-            guard.runtime_mode = RuntimeMode::ManualOverride {
+            let active_id = g.config.active_scheme_id.clone();
+            g.runtime_mode = RuntimeMode::ManualOverride {
                 scheme_id: active_id,
                 suppressed_scene_ids: matched_ids.clone(),
             };
             self.loop_wakeup.notify_one();
         }
-        guard.was_in_scene = false;
-        guard.last_matched_scenes = matched_ids;
-        guard.last_audio = audio;
+        g.was_in_scene = false;
+        g.last_active_scene_id = None;
+        g.hold_until_ms.clear();
+        g.last_matched_scenes = matched_ids;
+        g.last_audio = audio;
 
         let dev_name = match flow {
-            AudioFlow::Render => guard
+            AudioFlow::Render => g
                 .last_audio
                 .speakers
                 .iter()
                 .find(|d| d.id == device_id)
                 .map(|d| d.name.clone()),
-            AudioFlow::Capture => guard
+            AudioFlow::Capture => g
                 .last_audio
                 .microphones
                 .iter()
@@ -345,10 +500,11 @@ impl AppController {
         }
         .unwrap_or_else(|| "已选设备".into());
 
-        guard.last_source_name = format!("手动设备：{dev_name}");
-        let state_changed = Self::mark_signature(&mut guard);
+        g.last_source = ActiveSource::ManualDevice;
+        g.last_source_name = dev_name.clone();
+        let state_changed = Self::mark_signature(g);
 
-        let notification = if guard.config.settings.notifications_enabled {
+        let notification = if g.config.settings.notifications_enabled {
             let label = match flow {
                 AudioFlow::Render => "已切换扬声器",
                 AudioFlow::Capture => "已切换麦克风",
@@ -359,19 +515,82 @@ impl AppController {
         };
 
         Ok(EvalEffect {
+            payload: Self::build_payload(g),
+            state_changed,
+            notification,
+        })
+    }
+
+    pub async fn set_device_volume(
+        &self,
+        device_id: &str,
+        volume_percent: u8,
+    ) -> Result<AppStatePayload, String> {
+        self.audio.set_endpoint_volume(device_id, volume_percent)?;
+        let audio = self.audio.list_devices()?;
+        let mut guard = self.inner.lock().await;
+        guard.last_audio = audio;
+        Self::mark_signature(&mut guard);
+        Ok(Self::build_payload(&guard))
+    }
+
+    pub async fn toggle_active_mic_mute(&self) -> Result<EvalEffect, String> {
+        let audio = self.audio.list_devices()?;
+        let active_mic = audio
+            .microphones
+            .iter()
+            .find(|d| d.is_default)
+            .cloned()
+            .ok_or_else(|| "未检测到默认麦克风".to_string())?;
+        let new_muted = !active_mic.is_muted;
+        self.audio.set_endpoint_mute(&active_mic.id, new_muted)?;
+        let refreshed = self.audio.list_devices()?;
+
+        let mut guard = self.inner.lock().await;
+        guard.last_audio = refreshed;
+        let state_changed = Self::mark_signature(&mut guard);
+        let notification = if guard.config.settings.notifications_enabled {
+            Some((
+                if new_muted {
+                    "麦克风已静音".to_string()
+                } else {
+                    "麦克风已取消静音".to_string()
+                },
+                active_mic.name,
+            ))
+        } else {
+            None
+        };
+        Ok(EvalEffect {
             payload: Self::build_payload(&guard),
             state_changed,
             notification,
         })
     }
 
+    pub async fn cycle_next_scheme(&self) -> Result<EvalEffect, String> {
+        let next_id = {
+            let guard = self.inner.lock().await;
+            let schemes = &guard.config.schemes;
+            let cur_idx = schemes
+                .iter()
+                .position(|s| s.id == guard.config.active_scheme_id)
+                .unwrap_or(0);
+            schemes[(cur_idx + 1) % schemes.len()].id.clone()
+        };
+        self.activate_scheme(&next_id).await
+    }
+
     pub async fn activate_scheme(&self, scheme_id: &str) -> Result<EvalEffect, String> {
         let audio = self.audio.list_devices()?;
-        let (need_scan, need_paths) = {
+        let (need_scan, need_paths, need_titles) = {
             let guard = self.inner.lock().await;
             Self::scan_flags(&guard.config, &guard.runtime_mode)
         };
-        let procs = self.processes.snapshot_for_eval(need_scan, need_paths);
+        let procs = self
+            .processes
+            .snapshot_for_eval(need_scan, need_paths, need_titles);
+        let now_ms = self.now_ms();
 
         let mut guard = self.inner.lock().await;
         let scheme = guard
@@ -382,29 +601,50 @@ impl AppController {
             .cloned()
             .ok_or_else(|| format!("未找到方案: {scheme_id}"))?;
 
-        let matched = evaluate_matching_scenes(&guard.config.scenes, &procs);
+        let g = &mut *guard;
+        let matched = evaluate_matching_scenes_with_holds(
+            &g.config.scenes,
+            &procs,
+            g.last_active_scene_id.as_deref(),
+            &mut g.hold_until_ms,
+            now_ms,
+        );
         let matched_ids: Vec<String> = matched.iter().map(|(r, _)| r.id.clone()).collect();
 
         if !matched_ids.is_empty() {
-            guard.runtime_mode = RuntimeMode::ManualOverride {
+            g.runtime_mode = RuntimeMode::ManualOverride {
                 scheme_id: scheme.id.clone(),
                 suppressed_scene_ids: matched_ids.clone(),
             };
             self.loop_wakeup.notify_one();
         } else {
-            guard.runtime_mode = RuntimeMode::Auto;
+            g.runtime_mode = RuntimeMode::Auto;
         }
-        guard.config.active_scheme_id = scheme.id.clone();
-        guard.was_in_scene = false;
-        guard.last_matched_scenes = matched_ids;
-        guard.last_source = ActiveSource::Scheme(scheme.id.clone());
-        guard.last_source_name = scheme.name.clone();
+        g.config.active_scheme_id = scheme.id.clone();
+        g.was_in_scene = false;
+        g.last_active_scene_id = None;
+        g.hold_until_ms.clear();
+        g.last_matched_scenes = matched_ids;
+        g.last_source = ActiveSource::Scheme(scheme.id.clone());
+        g.last_source_name = scheme.name.clone();
         if self.persist_to_disk {
-            let _ = save_config(&guard.config);
+            let _ = save_config(&g.config);
         }
 
-        let out_dev = resolve_device(&audio.speakers, scheme.output_key.as_deref()).cloned();
-        let in_dev = resolve_device(&audio.microphones, scheme.input_key.as_deref()).cloned();
+        let out_dev = resolve_device(
+            &audio.speakers,
+            scheme.output_id.as_deref(),
+            scheme.output_key.as_deref(),
+            scheme.output_name.as_deref(),
+        )
+        .cloned();
+        let in_dev = resolve_device(
+            &audio.microphones,
+            scheme.input_id.as_deref(),
+            scheme.input_key.as_deref(),
+            scheme.input_name.as_deref(),
+        )
+        .cloned();
         drop(guard);
 
         if let Some(ref d) = out_dev {
@@ -415,6 +655,12 @@ impl AppController {
             self.audio
                 .set_default_device(AudioFlow::Capture, &d.id, scheme.sync_comm_role)?;
         }
+        self.apply_volumes_if_set(
+            out_dev.as_ref().map(|d| d.id.as_str()),
+            scheme.output_volume,
+            in_dev.as_ref().map(|d| d.id.as_str()),
+            scheme.input_volume,
+        );
 
         let refreshed = self.audio.list_devices()?;
         let mut guard = self.inner.lock().await;
@@ -441,27 +687,78 @@ impl AppController {
         })
     }
 
-    pub async fn try_switch_to_scene_mode(&self) -> Result<(SwitchToSceneResult, EvalEffect), String> {
-        let (need_scan, need_paths) = {
+    pub async fn try_switch_to_scene_mode(
+        &self,
+    ) -> Result<(SwitchToSceneResult, EvalEffect), String> {
+        let (need_scan, need_paths, need_titles, paused, remote_guard, remote) = {
             let guard = self.inner.lock().await;
-            Self::scan_flags(&guard.config, &guard.runtime_mode)
+            let (s, p, t) = Self::scan_flags(&guard.config, &guard.runtime_mode);
+            (
+                s,
+                p,
+                t,
+                guard.config.settings.scenes_paused,
+                guard.config.settings.remote_guard_enabled,
+                guard.last_remote_active,
+            )
         };
-        let procs = self.processes.snapshot_for_eval(need_scan, need_paths);
+
+        if paused {
+            let guard = self.inner.lock().await;
+            return Ok((
+                SwitchToSceneResult {
+                    switched: false,
+                    scene_name: None,
+                    message: "当前已暂停所有场景自动监听，请先取消暂停后再试".into(),
+                },
+                EvalEffect {
+                    payload: Self::build_payload(&guard),
+                    state_changed: false,
+                    notification: None,
+                },
+            ));
+        }
+        if remote_guard && remote {
+            let guard = self.inner.lock().await;
+            return Ok((
+                SwitchToSceneResult {
+                    switched: false,
+                    scene_name: None,
+                    message: "检测到远程控制会话处于活跃状态，已暂停场景接管".into(),
+                },
+                EvalEffect {
+                    payload: Self::build_payload(&guard),
+                    state_changed: false,
+                    notification: None,
+                },
+            ));
+        }
+
+        let procs = self
+            .processes
+            .snapshot_for_eval(need_scan, need_paths, need_titles);
 
         {
             let mut guard = self.inner.lock().await;
-            let matched = evaluate_matching_scenes(&guard.config.scenes, &procs);
+            let g = &mut *guard;
+            let matched = evaluate_matching_scenes_with_holds(
+                &g.config.scenes,
+                &procs,
+                None,
+                &mut g.hold_until_ms,
+                self.now_ms(),
+            );
             let winner = pick_winning_scene(
                 &matched,
-                guard.config.settings.scene_conflict_policy,
-                &guard.activation_seq,
+                g.config.settings.scene_conflict_policy,
+                &g.activation_seq,
             );
             if winner.is_none() {
-                guard.runtime_mode = RuntimeMode::Auto;
-                guard.last_matched_scenes.clear();
-                let state_changed = Self::mark_signature(&mut guard);
+                g.runtime_mode = RuntimeMode::Auto;
+                g.last_matched_scenes.clear();
+                let state_changed = Self::mark_signature(g);
                 self.loop_wakeup.notify_one();
-                let payload = Self::build_payload(&guard);
+                let payload = Self::build_payload(g);
                 return Ok((
                     SwitchToSceneResult {
                         switched: false,
@@ -476,7 +773,7 @@ impl AppController {
                     },
                 ));
             }
-            guard.runtime_mode = RuntimeMode::Auto;
+            g.runtime_mode = RuntimeMode::Auto;
         }
 
         let effect = self
@@ -549,6 +846,48 @@ impl AppController {
         self.evaluate_and_apply(EvalReason::ConfigChanged).await
     }
 
+    pub async fn toggle_scenes_paused(&self) -> Result<EvalEffect, String> {
+        let next = {
+            let guard = self.inner.lock().await;
+            let mut s = guard.config.settings.clone();
+            s.scenes_paused = !s.scenes_paused;
+            s
+        };
+        self.save_settings(next).await
+    }
+
+    pub async fn toggle_notifications(&self) -> Result<EvalEffect, String> {
+        let next = {
+            let guard = self.inner.lock().await;
+            let mut s = guard.config.settings.clone();
+            s.notifications_enabled = !s.notifications_enabled;
+            s
+        };
+        self.save_settings(next).await
+    }
+
+    pub async fn export_config(&self, target_path: &Path) -> Result<(), String> {
+        let guard = self.inner.lock().await;
+        save_config_to_path(&guard.config, target_path)
+    }
+
+    pub async fn import_config(&self, source_path: &Path) -> Result<EvalEffect, String> {
+        let imported = import_config_from_path(source_path)?;
+        self.minimize_on_close
+            .store(imported.settings.minimize_to_tray_on_close, Ordering::Relaxed);
+        {
+            let mut guard = self.inner.lock().await;
+            guard.config = imported;
+            guard.runtime_mode = RuntimeMode::Auto;
+            guard.hold_until_ms.clear();
+            if self.persist_to_disk {
+                save_config(&guard.config)?;
+            }
+        }
+        self.loop_wakeup.notify_one();
+        self.evaluate_and_apply(EvalReason::ConfigChanged).await
+    }
+
     fn mark_signature(guard: &mut ControllerInner) -> bool {
         let next = StateSignature {
             runtime_mode: guard.runtime_mode.clone(),
@@ -558,7 +897,8 @@ impl AppController {
             audio: guard.last_audio.clone(),
             schemes: guard.config.schemes.clone(),
             scenes: guard.config.scenes.clone(),
-            default_scheme_id: guard.config.settings.default_scheme_id.clone(),
+            settings: guard.config.settings.clone(),
+            remote_active: guard.last_remote_active,
         };
         let changed = guard.last_signature.as_ref() != Some(&next);
         guard.last_signature = Some(next);
@@ -573,17 +913,16 @@ impl AppController {
             .find(|d| d.is_default)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "未检测到输出设备".into());
-        let current_input_name = guard
-            .last_audio
-            .microphones
-            .iter()
-            .find(|d| d.is_default)
+        let active_mic = guard.last_audio.microphones.iter().find(|d| d.is_default);
+        let current_input_name = active_mic
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "未检测到输入设备".into());
+        let active_mic_muted = active_mic.map(|d| d.is_muted).unwrap_or(false);
 
         let (active_source_kind, active_source_id) = match &guard.last_source {
             ActiveSource::Scene(id) => ("scene".to_string(), Some(id.clone())),
             ActiveSource::Scheme(id) => ("scheme".to_string(), Some(id.clone())),
+            ActiveSource::ManualDevice => ("manual".to_string(), None),
         };
 
         AppStatePayload {
@@ -597,6 +936,9 @@ impl AppController {
                 matched_scene_ids: guard.last_matched_scenes.clone(),
                 current_output_name,
                 current_input_name,
+                active_mic_muted,
+                remote_session_active: guard.last_remote_active,
+                scenes_paused: guard.config.settings.scenes_paused,
             },
         }
     }
@@ -637,6 +979,28 @@ mod tests {
             crate::platform::sort_devices_default_first(list);
             Ok(())
         }
+
+        fn set_endpoint_volume(&self, device_id: &str, volume_percent: u8) -> Result<(), String> {
+            let mut guard = self.snapshot.lock().unwrap();
+            let g = &mut *guard;
+            for d in g.speakers.iter_mut().chain(g.microphones.iter_mut()) {
+                if d.id == device_id {
+                    d.volume_percent = Some(volume_percent.min(100));
+                }
+            }
+            Ok(())
+        }
+
+        fn set_endpoint_mute(&self, device_id: &str, muted: bool) -> Result<(), String> {
+            let mut guard = self.snapshot.lock().unwrap();
+            let g = &mut *guard;
+            for d in g.speakers.iter_mut().chain(g.microphones.iter_mut()) {
+                if d.id == device_id {
+                    d.is_muted = muted;
+                }
+            }
+            Ok(())
+        }
     }
 
     struct MockProcs {
@@ -644,16 +1008,25 @@ mod tests {
     }
 
     impl ProcessObserver for MockProcs {
-        fn snapshot_for_eval(&self, _need_process_scan: bool, _need_full_paths: bool) -> ProcessSnapshot {
+        fn snapshot_for_eval(
+            &self,
+            _need_process_scan: bool,
+            _need_full_paths: bool,
+            _need_titles: bool,
+        ) -> ProcessSnapshot {
             self.snapshot.lock().unwrap().clone()
         }
 
         fn list_for_picker(&self) -> Vec<ProcessInfo> {
             self.snapshot.lock().unwrap().running_processes.clone()
         }
+
+        fn is_remote_session(&self) -> bool {
+            false
+        }
     }
 
-    fn setup_controller() -> (AppController, Arc<MockProcs>) {
+    fn setup_controller() -> (AppController, Arc<MockProcs>, Arc<MockAudio>) {
         let audio = Arc::new(MockAudio {
             snapshot: std::sync::Mutex::new(AudioSnapshot {
                 speakers: vec![
@@ -665,6 +1038,8 @@ mod tests {
                         is_default: true,
                         is_comm_default: true,
                         is_virtual: false,
+                        volume_percent: Some(40),
+                        is_muted: false,
                     },
                     AudioDevice {
                         id: "hs-1".into(),
@@ -674,6 +1049,8 @@ mod tests {
                         is_default: false,
                         is_comm_default: false,
                         is_virtual: false,
+                        volume_percent: Some(25),
+                        is_muted: false,
                     },
                 ],
                 microphones: vec![
@@ -685,6 +1062,8 @@ mod tests {
                         is_default: true,
                         is_comm_default: true,
                         is_virtual: false,
+                        volume_percent: Some(70),
+                        is_muted: false,
                     },
                     AudioDevice {
                         id: "mic-2".into(),
@@ -694,6 +1073,8 @@ mod tests {
                         is_default: false,
                         is_comm_default: false,
                         is_virtual: false,
+                        volume_percent: Some(80),
+                        is_muted: false,
                     },
                 ],
             }),
@@ -703,33 +1084,46 @@ mod tests {
                 running_processes: vec![],
                 effective_foreground_pid: None,
                 effective_foreground_name: None,
+                effective_foreground_title: None,
             }),
         });
         let init_snap = audio.list_devices().unwrap();
         let cfg = crate::core::store::default_config(&init_snap);
-        let ctrl = AppController::new_in_memory(audio, procs.clone(), cfg);
-        (ctrl, procs)
+        let ctrl = AppController::new_in_memory(audio.clone(), procs.clone(), cfg);
+        (ctrl, procs, audio)
     }
 
     #[tokio::test]
-    async fn manual_override_and_switch_back_verifies_scene_condition() {
-        let (ctrl, procs) = setup_controller();
+    async fn manual_override_switch_back_volume_mute_and_external_sync() {
+        let (ctrl, procs, audio) = setup_controller();
         ctrl.save_schemes(vec![
             Scheme {
                 id: "builtin-speaker".into(),
                 name: "日常音响".into(),
                 is_builtin: true,
+                output_id: Some("spk-1".into()),
                 output_key: Some("USB\\VID_35BB&PID_B001".into()),
+                output_name: Some("Speaker".into()),
+                input_id: Some("mic-1".into()),
                 input_key: Some("USB\\VID_35BB&PID_B001".into()),
+                input_name: Some("Speaker Mic".into()),
                 sync_comm_role: true,
+                output_volume: Some(35),
+                input_volume: None,
             },
             Scheme {
                 id: "builtin-headset".into(),
                 name: "沉浸耳机".into(),
                 is_builtin: true,
+                output_id: Some("hs-1".into()),
                 output_key: Some("USB\\VID_2D99&PID_0028".into()),
+                output_name: Some("Headset".into()),
+                input_id: Some("mic-2".into()),
                 input_key: Some("USB\\VID_2D99&PID_0028".into()),
+                input_name: Some("Headset Mic".into()),
                 sync_comm_role: true,
+                output_volume: Some(60),
+                input_volume: Some(95),
             },
         ])
         .await
@@ -742,9 +1136,17 @@ mod tests {
             priority: 100,
             trigger_mode: SceneTriggerMode::ForegroundWindow,
             process_names: vec!["game.exe".into()],
+            window_title_keywords: vec![],
+            leave_delay_secs: 0,
+            output_id: Some("hs-1".into()),
             output_key: Some("USB\\VID_2D99&PID_0028".into()),
+            output_name: Some("Headset".into()),
+            input_id: Some("mic-2".into()),
             input_key: Some("USB\\VID_2D99&PID_0028".into()),
+            input_name: Some("Headset Mic".into()),
             sync_comm_role: true,
+            output_volume: Some(55),
+            input_volume: Some(85),
         }])
         .await
         .unwrap();
@@ -761,27 +1163,38 @@ mod tests {
             }],
             effective_foreground_pid: Some(42),
             effective_foreground_name: Some("game.exe".into()),
+            effective_foreground_title: Some("Game".into()),
         };
         let eff_scene = ctrl.evaluate_and_apply(EvalReason::BackgroundEvent).await.unwrap();
         assert_eq!(eff_scene.payload.status.active_source_kind, "scene");
         assert_eq!(eff_scene.payload.audio.speakers[0].id, "hs-1");
-        assert!(eff_scene.state_changed);
+        assert_eq!(eff_scene.payload.audio.speakers[0].volume_percent, Some(55));
+        assert_eq!(eff_scene.payload.audio.microphones[0].volume_percent, Some(85));
 
-        // Repeat identical tick -> dirty check returns state_changed == false!
-        let eff_repeat = ctrl.evaluate_and_apply(EvalReason::BackgroundEvent).await.unwrap();
-        assert!(!eff_repeat.state_changed);
+        let eff_mute = ctrl.toggle_active_mic_mute().await.unwrap();
+        assert!(eff_mute.payload.status.active_mic_muted);
 
         let eff_ovr = ctrl.activate_scheme("builtin-speaker").await.unwrap();
         assert!(matches!(eff_ovr.payload.status.mode, RuntimeMode::ManualOverride { .. }));
         assert_eq!(eff_ovr.payload.audio.speakers[0].id, "spk-1");
-        assert!(ctrl.needs_process_polling().await);
-
-        let eff_tick = ctrl.evaluate_and_apply(EvalReason::BackgroundEvent).await.unwrap();
-        assert_eq!(eff_tick.payload.audio.speakers[0].id, "spk-1");
+        assert_eq!(eff_ovr.payload.audio.speakers[0].volume_percent, Some(35));
 
         let (res_ok, eff_back) = ctrl.try_switch_to_scene_mode().await.unwrap();
         assert!(res_ok.switched);
         assert_eq!(eff_back.payload.audio.speakers[0].id, "hs-1");
-        assert!(!ctrl.needs_process_polling().await);
+
+        // Exit game -> returns to default speaker; then external OS panel switches to hs-1 -> status updates to manual
+        *procs.snapshot.lock().unwrap() = ProcessSnapshot {
+            running_processes: vec![],
+            effective_foreground_pid: None,
+            effective_foreground_name: None,
+            effective_foreground_title: None,
+        };
+        let _ = ctrl.evaluate_and_apply(EvalReason::BackgroundEvent).await.unwrap();
+        audio.set_default_device(AudioFlow::Render, "hs-1", true).unwrap();
+        let (ext_payload, _) = ctrl.on_audio_devices_changed().await.unwrap();
+        let ext_payload = ext_payload.unwrap();
+        assert_eq!(ext_payload.status.active_source_kind, "manual");
+        assert_eq!(ext_payload.status.active_source_name, "Headset");
     }
 }

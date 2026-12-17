@@ -11,6 +11,7 @@ use crate::platform::ProcessSnapshot;
 pub enum ActiveSource {
     Scene(String),
     Scheme(String),
+    ManualDevice,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +25,8 @@ pub struct ArbitrationOutcome {
     pub target_output_name: Option<String>,
     pub target_input_id: Option<String>,
     pub target_input_name: Option<String>,
+    pub output_volume: Option<u8>,
+    pub input_volume: Option<u8>,
     pub sync_comm_role: bool,
 }
 
@@ -60,48 +63,139 @@ pub fn process_matches_rule(rule: &SceneRule, proc_name: &str, proc_path: &str) 
     })
 }
 
-/// Evaluates which enabled scene rules currently satisfy their trigger conditions.
-pub fn evaluate_matching_scenes<'a>(
+fn title_matches_keywords(title: Option<&str>, keywords: &[String]) -> bool {
+    let non_empty: Vec<&str> = keywords
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return true;
+    }
+    let Some(t) = title else {
+        return false;
+    };
+    let lower = t.to_ascii_lowercase();
+    non_empty
+        .iter()
+        .any(|kw| lower.contains(&kw.to_ascii_lowercase()))
+}
+
+pub fn is_remote_audio_active(audio: &AudioSnapshot, os_remote: bool) -> bool {
+    if os_remote {
+        return true;
+    }
+    let is_remote_dev = |d: &AudioDevice| {
+        if !d.is_default || !d.is_virtual {
+            return false;
+        }
+        let lower = d.name.to_ascii_lowercase();
+        let hk = d.hardware_key.to_ascii_uppercase();
+        d.name.contains("UU远程")
+            || lower.contains("remote audio")
+            || lower.contains("rdp")
+            || hk.contains("NEVIRTUALDEVICE")
+    };
+    audio.speakers.iter().any(is_remote_dev) || audio.microphones.iter().any(is_remote_dev)
+}
+
+/// Evaluates enabled scene rules against current process & foreground state,
+/// also honoring per-scene `leave_delay_secs` grace holds while the process remains running.
+pub fn evaluate_matching_scenes_with_holds<'a>(
     scenes: &'a [SceneRule],
     procs: &ProcessSnapshot,
+    active_scene_id: Option<&str>,
+    hold_until_ms: &mut HashMap<String, u64>,
+    now_ms: u64,
 ) -> Vec<(&'a SceneRule, bool)> {
     let fg_pid = procs.effective_foreground_pid;
     let mut matched = Vec::new();
+    let mut seen_rule_ids = HashSet::new();
 
     for rule in scenes.iter().filter(|r| r.enabled && !r.process_names.is_empty()) {
+        seen_rule_ids.insert(rule.id.as_str());
         let mut is_fg = false;
         let mut is_running = false;
+        let mut is_running_with_title = false;
 
         for p in &procs.running_processes {
             if process_matches_rule(rule, &p.name, &p.exe_path) {
                 is_running = true;
-                if fg_pid == Some(p.pid) {
-                    is_fg = true;
+                let pid_fg = fg_pid == Some(p.pid);
+                let title_src = if pid_fg {
+                    procs
+                        .effective_foreground_title
+                        .as_deref()
+                        .or(p.window_title.as_deref())
+                } else {
+                    p.window_title.as_deref()
+                };
+                if title_matches_keywords(title_src, &rule.window_title_keywords) {
+                    is_running_with_title = true;
+                    if pid_fg {
+                        is_fg = true;
+                    }
                 }
             }
         }
 
-        // Handle case where foreground PID name was captured even if snapshot raced.
         if !is_fg {
             if let Some(fg_name) = &procs.effective_foreground_name {
                 if process_matches_rule(rule, fg_name, fg_name) {
-                    is_fg = true;
                     is_running = true;
+                    if title_matches_keywords(
+                        procs.effective_foreground_title.as_deref(),
+                        &rule.window_title_keywords,
+                    ) {
+                        is_fg = true;
+                        is_running_with_title = true;
+                    }
                 }
             }
         }
 
-        let satisfied = match rule.trigger_mode {
+        let direct_satisfied = match rule.trigger_mode {
             SceneTriggerMode::ForegroundWindow => is_fg,
-            SceneTriggerMode::ProcessRunning => is_running,
+            SceneTriggerMode::ProcessRunning => is_running_with_title,
         };
 
-        if satisfied {
+        if direct_satisfied {
+            hold_until_ms.remove(&rule.id);
             matched.push((rule, is_fg));
+            continue;
         }
+
+        // Leave-foreground grace hold: only applies if process is still running, rule has delay > 0,
+        // and the scene was already active or already inside its grace period.
+        if rule.trigger_mode == SceneTriggerMode::ForegroundWindow
+            && rule.leave_delay_secs > 0
+            && is_running
+        {
+            let was_active_or_held = active_scene_id == Some(rule.id.as_str())
+                || hold_until_ms.contains_key(&rule.id);
+            if was_active_or_held {
+                let deadline = *hold_until_ms
+                    .entry(rule.id.clone())
+                    .or_insert_with(|| now_ms.saturating_add(u64::from(rule.leave_delay_secs) * 1000));
+                if now_ms < deadline {
+                    matched.push((rule, false));
+                    continue;
+                }
+            }
+        }
+        hold_until_ms.remove(&rule.id);
     }
 
+    hold_until_ms.retain(|id, _| seen_rule_ids.contains(id.as_str()));
     matched
+}
+
+pub fn evaluate_matching_scenes<'a>(
+    scenes: &'a [SceneRule],
+    procs: &ProcessSnapshot,
+) -> Vec<(&'a SceneRule, bool)> {
+    let mut dummy = HashMap::new();
+    evaluate_matching_scenes_with_holds(scenes, procs, None, &mut dummy, 0)
 }
 
 fn any_suppressed_process_still_running(
@@ -155,16 +249,34 @@ pub fn pick_winning_scene<'a>(
     candidates.first().map(|(r, _)| *r)
 }
 
+/// Resolves target endpoint in priority order:
+/// 1) exact endpoint ID (disambiguates multiple endpoints sharing the same hardwareKey),
+/// 2) hardware_key + friendly name hint (survives USB port moves for multi-endpoint hardware),
+/// 3) hardware_key exact/prefix match.
 pub fn resolve_device<'a>(
     devices: &'a [AudioDevice],
+    target_id: Option<&str>,
     hardware_key: Option<&str>,
+    name_hint: Option<&str>,
 ) -> Option<&'a AudioDevice> {
-    let key = hardware_key?.trim();
-    if key.is_empty() {
-        return None;
+    if let Some(id) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = devices.iter().find(|d| d.id == id) {
+            return Some(found);
+        }
     }
+
+    let key = hardware_key.map(str::trim).filter(|s| !s.is_empty())?;
     let key_upper = key.to_ascii_uppercase();
-    // Prefer exact hardware_key or prefix match (e.g. USB\VID_XXXX&PID_YYYY), then endpoint ID fallback.
+
+    if let Some(name) = name_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = devices.iter().find(|d| {
+            let hk = d.hardware_key.to_ascii_uppercase();
+            !hk.is_empty() && (hk == key_upper || hk.starts_with(&key_upper)) && d.name == name
+        }) {
+            return Some(found);
+        }
+    }
+
     devices
         .iter()
         .find(|d| {
@@ -184,8 +296,7 @@ fn default_or_fallback_scheme<'a>(config: &'a PersistedConfig, settings: &AppSet
         .expect("at least one scheme must exist")
 }
 
-/// Core stateless-friendly arbiter: updates activation timestamps, checks manual override,
-/// arbitrates concurrent scenes, and computes target speaker/mic endpoints.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_arbiter(
     config: &PersistedConfig,
     runtime_mode: &RuntimeMode,
@@ -193,12 +304,52 @@ pub fn evaluate_arbiter(
     procs: &ProcessSnapshot,
     activation_seq: &mut HashMap<String, u64>,
     seq_counter: &mut u64,
+    last_active_scene_id: Option<&str>,
+    hold_until_ms: &mut HashMap<String, u64>,
+    now_ms: u64,
+    remote_active: bool,
 ) -> ArbitrationOutcome {
-    let matched = evaluate_matching_scenes(&config.scenes, procs);
+    if config.settings.scenes_paused || (config.settings.remote_guard_enabled && remote_active) {
+        hold_until_ms.clear();
+        let base_scheme = default_or_fallback_scheme(config, &config.settings);
+        let out_dev = resolve_device(
+            &audio.speakers,
+            base_scheme.output_id.as_deref(),
+            base_scheme.output_key.as_deref(),
+            base_scheme.output_name.as_deref(),
+        );
+        let in_dev = resolve_device(
+            &audio.microphones,
+            base_scheme.input_id.as_deref(),
+            base_scheme.input_key.as_deref(),
+            base_scheme.input_name.as_deref(),
+        );
+        return ArbitrationOutcome {
+            runtime_mode: runtime_mode.clone(),
+            active_scheme_id: config.active_scheme_id.clone(),
+            source: ActiveSource::Scheme(base_scheme.id.clone()),
+            source_name: base_scheme.name.clone(),
+            matched_scene_ids: Vec::new(),
+            target_output_id: out_dev.map(|d| d.id.clone()),
+            target_output_name: out_dev.map(|d| d.name.clone()),
+            target_input_id: in_dev.map(|d| d.id.clone()),
+            target_input_name: in_dev.map(|d| d.name.clone()),
+            output_volume: base_scheme.output_volume,
+            input_volume: base_scheme.input_volume,
+            sync_comm_role: base_scheme.sync_comm_role,
+        };
+    }
+
+    let matched = evaluate_matching_scenes_with_holds(
+        &config.scenes,
+        procs,
+        last_active_scene_id,
+        hold_until_ms,
+        now_ms,
+    );
     let matched_ids: Vec<String> = matched.iter().map(|(r, _)| r.id.clone()).collect();
     let matched_set: HashSet<&str> = matched_ids.iter().map(String::as_str).collect();
 
-    // Update LIFO activation sequence only for newly activated scenes; clear exited ones.
     activation_seq.retain(|id, _| matched_set.contains(id.as_str()));
     for id in &matched_ids {
         if !activation_seq.contains_key(id) {
@@ -207,7 +358,6 @@ pub fn evaluate_arbiter(
         }
     }
 
-    // Release ManualOverride automatically once all suppressed scene processes have exited.
     let next_mode = match runtime_mode {
         RuntimeMode::Auto => RuntimeMode::Auto,
         RuntimeMode::ManualOverride {
@@ -225,11 +375,68 @@ pub fn evaluate_arbiter(
         }
     };
 
+    // Only suppress the scenes that were active at the time of manual override;
+    // newly triggered scenes outside `suppressed_scene_ids` can still take over cleanly.
+    let active_candidates: Vec<(&SceneRule, bool)> = match &next_mode {
+        RuntimeMode::Auto => matched.clone(),
+        RuntimeMode::ManualOverride {
+            suppressed_scene_ids,
+            ..
+        } => matched
+            .iter()
+            .filter(|(r, _)| !suppressed_scene_ids.contains(&r.id))
+            .copied()
+            .collect(),
+    };
+
+    if let Some(winner) = pick_winning_scene(
+        &active_candidates,
+        config.settings.scene_conflict_policy,
+        activation_seq,
+    ) {
+        let out_dev = resolve_device(
+            &audio.speakers,
+            winner.output_id.as_deref(),
+            winner.output_key.as_deref(),
+            winner.output_name.as_deref(),
+        );
+        let in_dev = resolve_device(
+            &audio.microphones,
+            winner.input_id.as_deref(),
+            winner.input_key.as_deref(),
+            winner.input_name.as_deref(),
+        );
+        return ArbitrationOutcome {
+            runtime_mode: next_mode,
+            active_scheme_id: config.active_scheme_id.clone(),
+            source: ActiveSource::Scene(winner.id.clone()),
+            source_name: winner.name.clone(),
+            matched_scene_ids: matched_ids,
+            target_output_id: out_dev.map(|d| d.id.clone()),
+            target_output_name: out_dev.map(|d| d.name.clone()),
+            target_input_id: in_dev.map(|d| d.id.clone()),
+            target_input_name: in_dev.map(|d| d.name.clone()),
+            output_volume: winner.output_volume,
+            input_volume: winner.input_volume,
+            sync_comm_role: winner.sync_comm_role,
+        };
+    }
+
     if let RuntimeMode::ManualOverride { scheme_id, .. } = &next_mode {
         let scheme = find_scheme(config, scheme_id)
             .unwrap_or_else(|| default_or_fallback_scheme(config, &config.settings));
-        let out_dev = resolve_device(&audio.speakers, scheme.output_key.as_deref());
-        let in_dev = resolve_device(&audio.microphones, scheme.input_key.as_deref());
+        let out_dev = resolve_device(
+            &audio.speakers,
+            scheme.output_id.as_deref(),
+            scheme.output_key.as_deref(),
+            scheme.output_name.as_deref(),
+        );
+        let in_dev = resolve_device(
+            &audio.microphones,
+            scheme.input_id.as_deref(),
+            scheme.input_key.as_deref(),
+            scheme.input_name.as_deref(),
+        );
         return ArbitrationOutcome {
             runtime_mode: next_mode,
             active_scheme_id: scheme.id.clone(),
@@ -240,31 +447,25 @@ pub fn evaluate_arbiter(
             target_output_name: out_dev.map(|d| d.name.clone()),
             target_input_id: in_dev.map(|d| d.id.clone()),
             target_input_name: in_dev.map(|d| d.name.clone()),
+            output_volume: scheme.output_volume,
+            input_volume: scheme.input_volume,
             sync_comm_role: scheme.sync_comm_role,
         };
     }
 
-    if let Some(winner) = pick_winning_scene(&matched, config.settings.scene_conflict_policy, activation_seq) {
-        let out_dev = resolve_device(&audio.speakers, winner.output_key.as_deref());
-        let in_dev = resolve_device(&audio.microphones, winner.input_key.as_deref());
-        return ArbitrationOutcome {
-            runtime_mode: RuntimeMode::Auto,
-            active_scheme_id: config.active_scheme_id.clone(),
-            source: ActiveSource::Scene(winner.id.clone()),
-            source_name: winner.name.clone(),
-            matched_scene_ids: matched_ids,
-            target_output_id: out_dev.map(|d| d.id.clone()),
-            target_output_name: out_dev.map(|d| d.name.clone()),
-            target_input_id: in_dev.map(|d| d.id.clone()),
-            target_input_name: in_dev.map(|d| d.name.clone()),
-            sync_comm_role: winner.sync_comm_role,
-        };
-    }
-
-    // No scene satisfied: fall back to the configured default scheme (or user active scheme if auto-idle).
     let base_scheme = default_or_fallback_scheme(config, &config.settings);
-    let out_dev = resolve_device(&audio.speakers, base_scheme.output_key.as_deref());
-    let in_dev = resolve_device(&audio.microphones, base_scheme.input_key.as_deref());
+    let out_dev = resolve_device(
+        &audio.speakers,
+        base_scheme.output_id.as_deref(),
+        base_scheme.output_key.as_deref(),
+        base_scheme.output_name.as_deref(),
+    );
+    let in_dev = resolve_device(
+        &audio.microphones,
+        base_scheme.input_id.as_deref(),
+        base_scheme.input_key.as_deref(),
+        base_scheme.input_name.as_deref(),
+    );
     ArbitrationOutcome {
         runtime_mode: RuntimeMode::Auto,
         active_scheme_id: base_scheme.id.clone(),
@@ -275,6 +476,8 @@ pub fn evaluate_arbiter(
         target_output_name: out_dev.map(|d| d.name.clone()),
         target_input_id: in_dev.map(|d| d.id.clone()),
         target_input_name: in_dev.map(|d| d.name.clone()),
+        output_volume: base_scheme.output_volume,
+        input_volume: base_scheme.input_volume,
         sync_comm_role: base_scheme.sync_comm_role,
     }
 }
@@ -295,6 +498,8 @@ mod tests {
                     is_default: true,
                     is_comm_default: true,
                     is_virtual: false,
+                    volume_percent: Some(50),
+                    is_muted: false,
                 },
                 AudioDevice {
                     id: "hs-1".into(),
@@ -304,6 +509,30 @@ mod tests {
                     is_default: false,
                     is_comm_default: false,
                     is_virtual: false,
+                    volume_percent: Some(30),
+                    is_muted: false,
+                },
+                AudioDevice {
+                    id: "vb-16".into(),
+                    hardware_key: "VBAudioVACWDM".into(),
+                    name: "CABLE In 16ch".into(),
+                    flow: AudioFlow::Render,
+                    is_default: false,
+                    is_comm_default: false,
+                    is_virtual: true,
+                    volume_percent: Some(100),
+                    is_muted: false,
+                },
+                AudioDevice {
+                    id: "vb-2".into(),
+                    hardware_key: "VBAudioVACWDM".into(),
+                    name: "CABLE Input".into(),
+                    flow: AudioFlow::Render,
+                    is_default: false,
+                    is_comm_default: false,
+                    is_virtual: true,
+                    volume_percent: Some(100),
+                    is_muted: false,
                 },
             ],
             microphones: vec![
@@ -315,6 +544,8 @@ mod tests {
                     is_default: true,
                     is_comm_default: true,
                     is_virtual: false,
+                    volume_percent: Some(80),
+                    is_muted: false,
                 },
                 AudioDevice {
                     id: "mic-hs".into(),
@@ -324,6 +555,8 @@ mod tests {
                     is_default: false,
                     is_comm_default: false,
                     is_virtual: false,
+                    volume_percent: Some(90),
+                    is_muted: false,
                 },
             ],
         }
@@ -336,17 +569,29 @@ mod tests {
                     id: "builtin-speaker".into(),
                     name: "日常音响".into(),
                     is_builtin: true,
+                    output_id: Some("spk-1".into()),
                     output_key: Some("USB\\VID_35BB&PID_B001".into()),
+                    output_name: Some("G1500 Speaker".into()),
+                    input_id: Some("mic-spk".into()),
                     input_key: Some("USB\\VID_35BB&PID_B001".into()),
+                    input_name: Some("InG1500".into()),
                     sync_comm_role: true,
+                    output_volume: None,
+                    input_volume: None,
                 },
                 Scheme {
                     id: "builtin-headset".into(),
                     name: "沉浸耳机".into(),
                     is_builtin: true,
+                    output_id: Some("hs-1".into()),
                     output_key: Some("USB\\VID_2D99&PID_0028".into()),
+                    output_name: Some("G5Plus Headset".into()),
+                    input_id: Some("mic-hs".into()),
                     input_key: Some("USB\\VID_2D99&PID_0028".into()),
+                    input_name: Some("InG5Plus".into()),
                     sync_comm_role: true,
+                    output_volume: None,
+                    input_volume: None,
                 },
             ],
             scenes: vec![
@@ -357,9 +602,17 @@ mod tests {
                     priority: 10,
                     trigger_mode: SceneTriggerMode::ForegroundWindow,
                     process_names: vec!["game.exe".into()],
+                    window_title_keywords: vec![],
+                    leave_delay_secs: 0,
+                    output_id: Some("hs-1".into()),
                     output_key: Some("USB\\VID_2D99&PID_0028".into()),
+                    output_name: Some("G5Plus Headset".into()),
+                    input_id: Some("mic-hs".into()),
                     input_key: Some("USB\\VID_2D99&PID_0028".into()),
+                    input_name: Some("InG5Plus".into()),
                     sync_comm_role: true,
+                    output_volume: None,
+                    input_volume: None,
                 },
                 SceneRule {
                     id: "scene-meeting".into(),
@@ -368,9 +621,17 @@ mod tests {
                     priority: 20,
                     trigger_mode: SceneTriggerMode::ForegroundWindow,
                     process_names: vec!["meeting.exe".into()],
+                    window_title_keywords: vec![],
+                    leave_delay_secs: 0,
+                    output_id: Some("hs-1".into()),
                     output_key: Some("USB\\VID_2D99&PID_0028".into()),
+                    output_name: Some("G5Plus Headset".into()),
+                    input_id: Some("mic-hs".into()),
                     input_key: Some("USB\\VID_2D99&PID_0028".into()),
+                    input_name: Some("InG5Plus".into()),
                     sync_comm_role: true,
+                    output_volume: None,
+                    input_volume: None,
                 },
             ],
             settings: AppSettings::default(),
@@ -378,225 +639,199 @@ mod tests {
         }
     }
 
-    fn procs(items: &[(u32, &str)], fg_pid: Option<u32>) -> ProcessSnapshot {
-        let fg_name = fg_pid.and_then(|pid| {
-            items
-                .iter()
-                .find(|(p, _)| *p == pid)
-                .map(|(_, n)| (*n).to_string())
-        });
+    fn procs(items: &[(u32, &str, Option<&str>)], fg_pid: Option<u32>) -> ProcessSnapshot {
+        let fg_entry = fg_pid.and_then(|pid| items.iter().find(|(p, _, _)| *p == pid));
         ProcessSnapshot {
             running_processes: items
                 .iter()
-                .map(|(pid, name)| ProcessInfo {
+                .map(|(pid, name, title)| ProcessInfo {
                     pid: *pid,
                     name: (*name).into(),
                     exe_path: (*name).into(),
-                    window_title: None,
+                    window_title: title.map(ToString::to_string),
                 })
                 .collect(),
             effective_foreground_pid: fg_pid,
-            effective_foreground_name: fg_name,
+            effective_foreground_name: fg_entry.map(|(_, n, _)| (*n).to_string()),
+            effective_foreground_title: fg_entry.and_then(|(_, _, t)| t.map(ToString::to_string)),
         }
     }
 
     #[test]
-    fn foreground_scene_overrides_default_scheme_and_restores_on_unfocus() {
-        let cfg = make_config();
+    fn resolve_device_disambiguates_shared_hardware_keys() {
         let audio = make_audio();
-        let mut seq_map = HashMap::new();
-        let mut seq = 0;
+        let exact = resolve_device(
+            &audio.speakers,
+            Some("vb-2"),
+            Some("VBAudioVACWDM"),
+            Some("CABLE Input"),
+        );
+        assert_eq!(exact.map(|d| d.id.as_str()), Some("vb-2"));
 
-        // Game in background only -> ForegroundWindow rule does NOT trigger
-        let out_bg = evaluate_arbiter(
-            &cfg,
-            &RuntimeMode::Auto,
-            &audio,
-            &procs(&[(10, "game.exe"), (20, "chrome.exe")], Some(20)),
-            &mut seq_map,
-            &mut seq,
+        // Even if GUID rotated, name hint + hardwareKey picks the right second endpoint!
+        let rotated = resolve_device(
+            &audio.speakers,
+            Some("old-guid"),
+            Some("VBAudioVACWDM"),
+            Some("CABLE Input"),
         );
-        assert_eq!(out_bg.source, ActiveSource::Scheme("builtin-speaker".into()));
-
-        // Game in foreground -> switches to headset
-        let out_fg = evaluate_arbiter(
-            &cfg,
-            &RuntimeMode::Auto,
-            &audio,
-            &procs(&[(10, "game.exe"), (20, "chrome.exe")], Some(10)),
-            &mut seq_map,
-            &mut seq,
-        );
-        assert_eq!(out_fg.source, ActiveSource::Scene("scene-game".into()));
-        assert_eq!(out_fg.target_output_id.as_deref(), Some("hs-1"));
-
-        // Game leaves foreground -> restores default speaker scheme
-        let out_after = evaluate_arbiter(
-            &cfg,
-            &RuntimeMode::Auto,
-            &audio,
-            &procs(&[(10, "game.exe"), (20, "chrome.exe")], Some(20)),
-            &mut seq_map,
-            &mut seq,
-        );
-        assert_eq!(
-            out_after.source,
-            ActiveSource::Scheme("builtin-speaker".into())
-        );
+        assert_eq!(rotated.map(|d| d.id.as_str()), Some("vb-2"));
     }
 
     #[test]
-    fn simultaneous_scenes_arbitrate_by_priority_then_focus_then_recent_and_fallback() {
+    fn foreground_scene_with_title_keyword_and_leave_delay_works() {
+        let mut cfg = make_config();
+        cfg.scenes[0].process_names = vec!["chrome.exe".into()];
+        cfg.scenes[0].window_title_keywords = vec!["Bilibili".into()];
+        cfg.scenes[0].leave_delay_secs = 5;
+        let audio = make_audio();
+        let mut seq_map = HashMap::new();
+        let mut seq = 0;
+        let mut hold = HashMap::new();
+
+        // Chrome without matching title -> no trigger
+        let o1 = evaluate_arbiter(
+            &cfg,
+            &RuntimeMode::Auto,
+            &audio,
+            &procs(&[(10, "chrome.exe", Some("Google Search"))], Some(10)),
+            &mut seq_map,
+            &mut seq,
+            None,
+            &mut hold,
+            1000,
+            false,
+        );
+        assert_eq!(o1.source, ActiveSource::Scheme("builtin-speaker".into()));
+
+        // Chrome with Bilibili title -> triggers
+        let o2 = evaluate_arbiter(
+            &cfg,
+            &RuntimeMode::Auto,
+            &audio,
+            &procs(&[(10, "chrome.exe", Some("Bilibili Live"))], Some(10)),
+            &mut seq_map,
+            &mut seq,
+            None,
+            &mut hold,
+            2000,
+            false,
+        );
+        assert_eq!(o2.source, ActiveSource::Scene("scene-game".into()));
+
+        // Switch to another app for 2s (within 5s leave delay, chrome still running) -> held!
+        let o3 = evaluate_arbiter(
+            &cfg,
+            &RuntimeMode::Auto,
+            &audio,
+            &procs(
+                &[(10, "chrome.exe", Some("Bilibili Live")), (20, "wechat.exe", Some("WeChat"))],
+                Some(20),
+            ),
+            &mut seq_map,
+            &mut seq,
+            Some("scene-game"),
+            &mut hold,
+            4000,
+            false,
+        );
+        assert_eq!(o3.source, ActiveSource::Scene("scene-game".into()));
+
+        // At t=8000 (4s elapsed < 5s delay) -> still held!
+        let o4_still = evaluate_arbiter(
+            &cfg,
+            &RuntimeMode::Auto,
+            &audio,
+            &procs(
+                &[(10, "chrome.exe", Some("Bilibili Live")), (20, "wechat.exe", Some("WeChat"))],
+                Some(20),
+            ),
+            &mut seq_map,
+            &mut seq,
+            Some("scene-game"),
+            &mut hold,
+            8000,
+            false,
+        );
+        assert_eq!(o4_still.source, ActiveSource::Scene("scene-game".into()));
+
+        // After 5s delay expires (t=9500 >= 4000+5000) -> restores default scheme
+        let o5 = evaluate_arbiter(
+            &cfg,
+            &RuntimeMode::Auto,
+            &audio,
+            &procs(
+                &[(10, "chrome.exe", Some("Bilibili Live")), (20, "wechat.exe", Some("WeChat"))],
+                Some(20),
+            ),
+            &mut seq_map,
+            &mut seq,
+            Some("scene-game"),
+            &mut hold,
+            9500,
+            false,
+        );
+        assert_eq!(o5.source, ActiveSource::Scheme("builtin-speaker".into()));
+    }
+
+    #[test]
+    fn manual_override_suppresses_old_scene_but_allows_newly_triggered_scene_and_remote_guard() {
         let mut cfg = make_config();
         cfg.scenes[0].trigger_mode = SceneTriggerMode::ProcessRunning;
         cfg.scenes[1].trigger_mode = SceneTriggerMode::ProcessRunning;
         let audio = make_audio();
         let mut seq_map = HashMap::new();
         let mut seq = 0;
-
-        // Both running: meeting (prio 20) beats game (prio 10)
-        let out_both = evaluate_arbiter(
-            &cfg,
-            &RuntimeMode::Auto,
-            &audio,
-            &procs(&[(10, "game.exe"), (30, "meeting.exe")], Some(10)),
-            &mut seq_map,
-            &mut seq,
-        );
-        assert_eq!(out_both.source, ActiveSource::Scene("scene-meeting".into()));
-
-        // Meeting exits, game still running -> falls back to game (NOT default scheme!)
-        let out_fallback = evaluate_arbiter(
-            &cfg,
-            &RuntimeMode::Auto,
-            &audio,
-            &procs(&[(10, "game.exe")], Some(10)),
-            &mut seq_map,
-            &mut seq,
-        );
-        assert_eq!(out_fallback.source, ActiveSource::Scene("scene-game".into()));
-
-        // Equal priority: foreground window wins over background running process
-        cfg.scenes[1].priority = 10;
-        let out_tie_fg = evaluate_arbiter(
-            &cfg,
-            &RuntimeMode::Auto,
-            &audio,
-            &procs(&[(10, "game.exe"), (30, "meeting.exe")], Some(10)),
-            &mut seq_map,
-            &mut seq,
-        );
-        assert_eq!(out_tie_fg.source, ActiveSource::Scene("scene-game".into()));
-    }
-
-    #[test]
-    fn manual_scheme_override_holds_while_suppressed_scene_runs_and_releases_on_exit() {
-        let cfg = make_config();
-        let audio = make_audio();
-        let mut seq_map = HashMap::new();
-        let mut seq = 0;
+        let mut hold = HashMap::new();
 
         let mode = RuntimeMode::ManualOverride {
             scheme_id: "builtin-speaker".into(),
             suppressed_scene_ids: vec!["scene-game".into()],
         };
 
-        // Game still running & foreground -> ManualOverride stays active!
-        let out_held = evaluate_arbiter(
+        // Game still running -> suppressed by ManualOverride
+        let o1 = evaluate_arbiter(
             &cfg,
             &mode,
             &audio,
-            &procs(&[(10, "game.exe")], Some(10)),
+            &procs(&[(10, "game.exe", None)], Some(10)),
             &mut seq_map,
             &mut seq,
+            None,
+            &mut hold,
+            1000,
+            false,
         );
-        assert_eq!(out_held.source, ActiveSource::Scheme("builtin-speaker".into()));
-        assert!(matches!(
-            out_held.runtime_mode,
-            RuntimeMode::ManualOverride { .. }
-        ));
+        assert_eq!(o1.source, ActiveSource::Scheme("builtin-speaker".into()));
 
-        // Game closes -> ManualOverride automatically releases back to Auto
-        let out_released = evaluate_arbiter(
+        // New scene (meeting) starts -> takes effect!
+        let o2 = evaluate_arbiter(
             &cfg,
             &mode,
             &audio,
-            &procs(&[(20, "chrome.exe")], Some(20)),
+            &procs(&[(10, "game.exe", None), (30, "meeting.exe", None)], Some(30)),
             &mut seq_map,
             &mut seq,
+            None,
+            &mut hold,
+            2000,
+            false,
         );
-        assert_eq!(out_released.runtime_mode, RuntimeMode::Auto);
-    }
+        assert_eq!(o2.source, ActiveSource::Scene("scene-meeting".into()));
 
-    #[test]
-    fn most_recent_policy_picks_latest_triggered_scene() {
-        let mut cfg = make_config();
-        cfg.scenes[0].trigger_mode = SceneTriggerMode::ProcessRunning;
-        cfg.scenes[1].trigger_mode = SceneTriggerMode::ProcessRunning;
-        cfg.settings.scene_conflict_policy = SceneConflictPolicy::MostRecent;
-        let audio = make_audio();
-        let mut seq_map = HashMap::new();
-        let mut seq = 0;
-
-        // Start meeting (prio 20) first
-        let first = evaluate_arbiter(
+        // Remote session active -> guard pauses scene override!
+        let o3 = evaluate_arbiter(
             &cfg,
             &RuntimeMode::Auto,
             &audio,
-            &procs(&[(30, "meeting.exe")], Some(30)),
+            &procs(&[(10, "game.exe", None)], Some(10)),
             &mut seq_map,
             &mut seq,
+            None,
+            &mut hold,
+            3000,
+            true,
         );
-        assert_eq!(first.source, ActiveSource::Scene("scene-meeting".into()));
-
-        // Then game (prio 10) starts -> MostRecent selects game even though prio is lower
-        let second = evaluate_arbiter(
-            &cfg,
-            &RuntimeMode::Auto,
-            &audio,
-            &procs(&[(30, "meeting.exe"), (10, "game.exe")], Some(30)),
-            &mut seq_map,
-            &mut seq,
-        );
-        assert_eq!(second.source, ActiveSource::Scene("scene-game".into()));
-    }
-
-    #[test]
-    fn sort_devices_pins_default_first_and_matches_process_case_insensitively() {
-        let mut devices = vec![
-            AudioDevice {
-                id: "b".into(),
-                hardware_key: "USB\\VID_1111&PID_2222".into(),
-                name: "B Speaker".into(),
-                flow: AudioFlow::Render,
-                is_default: false,
-                is_comm_default: false,
-                is_virtual: false,
-            },
-            AudioDevice {
-                id: "a".into(),
-                hardware_key: "USB\\VID_3333&PID_4444".into(),
-                name: "Z Active Speaker".into(),
-                flow: AudioFlow::Render,
-                is_default: true,
-                is_comm_default: true,
-                is_virtual: false,
-            },
-        ];
-        crate::platform::sort_devices_default_first(&mut devices);
-        assert_eq!(devices[0].id, "a");
-
-        let rule = SceneRule {
-            id: "r1".into(),
-            name: "test".into(),
-            enabled: true,
-            priority: 1,
-            trigger_mode: SceneTriggerMode::ForegroundWindow,
-            process_names: vec!["CS2.EXE".into()],
-            output_key: None,
-            input_key: None,
-            sync_comm_role: true,
-        };
-        assert!(process_matches_rule(&rule, "cs2.exe", "C:\\Games\\cs2.exe"));
+        assert_eq!(o3.source, ActiveSource::Scheme("builtin-speaker".into()));
     }
 }

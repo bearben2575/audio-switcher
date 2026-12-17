@@ -14,9 +14,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, SM_REMOTESESSION,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 use crate::core::model::ProcessInfo;
@@ -27,6 +27,7 @@ struct ForegroundMemory {
     last_pid: Option<u32>,
     last_name: Option<String>,
     last_path: Option<String>,
+    last_title: Option<String>,
 }
 
 pub struct WindowsProcessObserver {
@@ -109,6 +110,27 @@ fn is_transient_shell_class(hwnd: HWND) -> bool {
     )
 }
 
+fn read_hwnd_title(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
 fn query_process_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
@@ -132,17 +154,55 @@ fn query_process_path(pid: u32) -> Option<String> {
     }
 }
 
+/// Fallback when `OpenProcess` is denied (e.g. anti-cheat / protected elevated processes):
+/// Toolhelp snapshot reads `szExeFile` without opening a process handle.
+fn find_exe_name_via_toolhelp(target_pid: u32) -> Option<String> {
+    if target_pid == 0 {
+        return None;
+    }
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == target_pid {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                    if !name.is_empty() {
+                        found = Some(name);
+                    }
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
 fn update_effective_foreground(
     hwnd: HWND,
     self_pid: u32,
     mem: &Mutex<ForegroundMemory>,
-) -> (Option<u32>, Option<String>, Option<String>) {
+) -> (Option<u32>, Option<String>, Option<String>, Option<String>) {
     if hwnd.0.is_null() {
         let guard = mem.lock().unwrap();
         return (
             guard.last_pid,
             guard.last_name.clone(),
             guard.last_path.clone(),
+            guard.last_title.clone(),
         );
     }
 
@@ -159,32 +219,47 @@ fn update_effective_foreground(
             guard.last_pid,
             guard.last_name.clone(),
             guard.last_path.clone(),
+            guard.last_title.clone(),
         );
     }
 
+    let title = read_hwnd_title(hwnd);
     {
-        let guard = mem.lock().unwrap();
+        let mut guard = mem.lock().unwrap();
         if guard.last_pid == Some(pid) && guard.last_name.is_some() {
+            if title.is_some() {
+                guard.last_title = title;
+            }
             return (
                 guard.last_pid,
                 guard.last_name.clone(),
                 guard.last_path.clone(),
+                guard.last_title.clone(),
             );
         }
     }
 
     let full_path = query_process_path(pid);
-    let name = full_path.as_ref().and_then(|p| {
-        p.rsplit_once(['\\', '/'])
-            .map(|(_, f)| f.to_string())
-            .or_else(|| Some(p.clone()))
-    });
+    let name = full_path
+        .as_ref()
+        .and_then(|p| {
+            p.rsplit_once(['\\', '/'])
+                .map(|(_, f)| f.to_string())
+                .or_else(|| Some(p.clone()))
+        })
+        .or_else(|| find_exe_name_via_toolhelp(pid));
 
     let mut guard = mem.lock().unwrap();
     guard.last_pid = Some(pid);
     guard.last_name = name.clone();
     guard.last_path = full_path.clone();
-    (guard.last_pid, guard.last_name.clone(), guard.last_path.clone())
+    guard.last_title = title.clone();
+    (
+        guard.last_pid,
+        guard.last_name.clone(),
+        guard.last_path.clone(),
+        guard.last_title.clone(),
+    )
 }
 
 fn collect_visible_window_titles(self_pid: u32) -> HashMap<u32, String> {
@@ -197,22 +272,13 @@ fn collect_visible_window_titles(self_pid: u32) -> HashMap<u32, String> {
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return BOOL(1);
-        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == ctx.self_pid || ctx.titles.contains_key(&pid) {
             return BOOL(1);
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let copied = GetWindowTextW(hwnd, &mut buf);
-        if copied > 0 {
-            let title = String::from_utf16_lossy(&buf[..copied as usize]);
-            if !title.trim().is_empty() {
-                ctx.titles.insert(pid, title);
-            }
+        if let Some(title) = read_hwnd_title(hwnd) {
+            ctx.titles.insert(pid, title);
         }
         BOOL(1)
     }
@@ -227,7 +293,11 @@ fn collect_visible_window_titles(self_pid: u32) -> HashMap<u32, String> {
     ctx.titles
 }
 
-fn enumerate_processes(self_pid: u32, include_titles: bool, include_paths: bool) -> Vec<ProcessInfo> {
+fn enumerate_processes(
+    self_pid: u32,
+    include_titles: bool,
+    include_paths: bool,
+) -> Vec<ProcessInfo> {
     let titles = if include_titles {
         collect_visible_window_titles(self_pid)
     } else {
@@ -278,13 +348,22 @@ fn enumerate_processes(self_pid: u32, include_titles: bool, include_paths: bool)
 }
 
 impl ProcessObserver for WindowsProcessObserver {
-    fn snapshot_for_eval(&self, need_process_scan: bool, need_full_paths: bool) -> ProcessSnapshot {
+    fn snapshot_for_eval(
+        &self,
+        need_process_scan: bool,
+        need_full_paths: bool,
+        need_titles: bool,
+    ) -> ProcessSnapshot {
         let hwnd = unsafe { GetForegroundWindow() };
-        let (effective_foreground_pid, effective_foreground_name, effective_foreground_path) =
-            update_effective_foreground(hwnd, self.self_pid, &self.fg_memory);
+        let (
+            effective_foreground_pid,
+            effective_foreground_name,
+            effective_foreground_path,
+            effective_foreground_title,
+        ) = update_effective_foreground(hwnd, self.self_pid, &self.fg_memory);
 
         let running_processes = if need_process_scan {
-            enumerate_processes(self.self_pid, false, need_full_paths)
+            enumerate_processes(self.self_pid, need_titles, need_full_paths)
         } else if let (Some(pid), Some(name)) =
             (effective_foreground_pid, effective_foreground_name.as_ref())
         {
@@ -292,7 +371,7 @@ impl ProcessObserver for WindowsProcessObserver {
                 pid,
                 name: name.clone(),
                 exe_path: effective_foreground_path.unwrap_or_else(|| name.clone()),
-                window_title: None,
+                window_title: effective_foreground_title.clone(),
             }]
         } else {
             Vec::new()
@@ -302,10 +381,15 @@ impl ProcessObserver for WindowsProcessObserver {
             running_processes,
             effective_foreground_pid,
             effective_foreground_name,
+            effective_foreground_title,
         }
     }
 
     fn list_for_picker(&self) -> Vec<ProcessInfo> {
         enumerate_processes(self.self_pid, true, true)
+    }
+
+    fn is_remote_session(&self) -> bool {
+        unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
     }
 }

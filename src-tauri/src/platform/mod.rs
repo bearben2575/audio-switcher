@@ -13,6 +13,7 @@ pub struct ProcessSnapshot {
     pub running_processes: Vec<ProcessInfo>,
     pub effective_foreground_pid: Option<u32>,
     pub effective_foreground_name: Option<String>,
+    pub effective_foreground_title: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -21,7 +22,7 @@ pub enum BackendEvent {
     ForegroundChanged,
 }
 
-/// Cross-platform audio device enumeration and default endpoint control.
+/// Cross-platform audio device enumeration, default endpoint switching, and volume/mute control.
 pub trait AudioBackend: Send + Sync {
     fn list_devices(&self) -> Result<AudioSnapshot, String>;
     fn set_default_device(
@@ -30,16 +31,25 @@ pub trait AudioBackend: Send + Sync {
         device_id: &str,
         include_comm: bool,
     ) -> Result<(), String>;
+    fn set_endpoint_volume(&self, device_id: &str, volume_percent: u8) -> Result<(), String>;
+    fn set_endpoint_mute(&self, device_id: &str, muted: bool) -> Result<(), String>;
 }
 
-/// Cross-platform process list and non-self foreground window observer.
+/// Cross-platform process list, foreground window, and remote session observer.
 pub trait ProcessObserver: Send + Sync {
     /// Lightweight snapshot for background rule evaluation.
-    /// When `need_process_scan` is false, only the non-self foreground process is inspected.
-    fn snapshot_for_eval(&self, need_process_scan: bool, need_full_paths: bool) -> ProcessSnapshot;
+    fn snapshot_for_eval(
+        &self,
+        need_process_scan: bool,
+        need_full_paths: bool,
+        need_titles: bool,
+    ) -> ProcessSnapshot;
 
     /// Full process list with visible window titles, called on-demand by UI pickers.
     fn list_for_picker(&self) -> Vec<ProcessInfo>;
+
+    /// Returns true if the OS reports an active remote desktop session.
+    fn is_remote_session(&self) -> bool;
 }
 
 /// Sorts devices so that the currently active system default device always appears first.

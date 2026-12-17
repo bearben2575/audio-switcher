@@ -10,6 +10,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE};
 use windows::Win32::Foundation::{BOOL, LPARAM};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
     IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
@@ -132,6 +133,18 @@ unsafe fn read_device_name(device: &IMMDevice) -> String {
     String::from("Unknown Audio Device")
 }
 
+unsafe fn read_volume_and_mute(device: &IMMDevice) -> (Option<u8>, bool) {
+    let Ok(ep_vol) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else {
+        return (None, false);
+    };
+    let vol = ep_vol
+        .GetMasterVolumeLevelScalar()
+        .ok()
+        .map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as u8);
+    let muted = ep_vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+    (vol, muted)
+}
+
 /// Normalizes USB hardware IDs to `USB\VID_XXXX&PID_YYYY` so firmware revisions or MI suffixes never break matching.
 fn normalize_hardware_key(raw_hwids: &[String]) -> (String, bool) {
     let mut first = String::new();
@@ -156,9 +169,7 @@ fn normalize_hardware_key(raw_hwids: &[String]) -> (String, bool) {
         if upper.starts_with("USB\\VID_") {
             if let Some(pid_idx) = upper.find("&PID_") {
                 let after_pid = &upper[pid_idx + 5..];
-                let pid_len = after_pid
-                    .find('&')
-                    .unwrap_or(after_pid.len());
+                let pid_len = after_pid.find('&').unwrap_or(after_pid.len());
                 let base = &upper[..pid_idx + 5 + pid_len];
                 return (base.to_string(), is_virtual);
             }
@@ -213,7 +224,8 @@ fn query_parent_hardware_key(endpoint_id: &str, display_name: &str) -> (String, 
             return (String::new(), is_virtual_name(display_name));
         }
 
-        let u16_slice = std::slice::from_raw_parts(buf.as_ptr() as *const u16, (buf_size as usize) / 2);
+        let u16_slice =
+            std::slice::from_raw_parts(buf.as_ptr() as *const u16, (buf_size as usize) / 2);
         let decoded = String::from_utf16_lossy(u16_slice);
         let hwids: Vec<String> = decoded
             .split('\0')
@@ -236,7 +248,11 @@ fn is_virtual_name(name: &str) -> bool {
         || name.contains("虚拟")
 }
 
-unsafe fn get_default_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+unsafe fn get_default_id(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    role: ERole,
+) -> Option<String> {
     let dev = enumerator.GetDefaultAudioEndpoint(flow, role).ok()?;
     let ptr = dev.GetId().ok()?;
     let id = pwstr_to_string_and_free(ptr);
@@ -275,6 +291,7 @@ unsafe fn enumerate_flow(
             continue;
         }
         let name = read_device_name(&dev);
+        let (volume_percent, is_muted) = read_volume_and_mute(&dev);
         let (hardware_key, is_virtual) = query_parent_hardware_key(&id, &name);
         let is_default = default_id.as_deref() == Some(id.as_str());
         let is_comm_default = comm_id.as_deref() == Some(id.as_str());
@@ -286,11 +303,25 @@ unsafe fn enumerate_flow(
             is_default,
             is_comm_default,
             is_virtual,
+            volume_percent,
+            is_muted,
         });
     }
 
     sort_devices_default_first(&mut list);
     Ok(list)
+}
+
+unsafe fn activate_endpoint_volume(device_id: &str) -> Result<IAudioEndpointVolume, String> {
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator) failed: {e}"))?;
+    let wide_id: Vec<u16> = format!("{device_id}\0").encode_utf16().collect();
+    let device = enumerator
+        .GetDevice(PCWSTR(wide_id.as_ptr()))
+        .map_err(|e| format!("GetDevice({device_id}) failed: {e}"))?;
+    device
+        .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+        .map_err(|e| format!("Activate(IAudioEndpointVolume) failed: {e}"))
 }
 
 impl AudioBackend for WindowsAudioBackend {
@@ -340,6 +371,27 @@ impl AudioBackend for WindowsAudioBackend {
         }
         Ok(())
     }
+
+    fn set_endpoint_volume(&self, device_id: &str, volume_percent: u8) -> Result<(), String> {
+        ensure_com_init();
+        let scalar = (volume_percent.min(100) as f32) / 100.0;
+        unsafe {
+            let ep_vol = activate_endpoint_volume(device_id)?;
+            ep_vol
+                .SetMasterVolumeLevelScalar(scalar, std::ptr::null())
+                .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {e}"))
+        }
+    }
+
+    fn set_endpoint_mute(&self, device_id: &str, muted: bool) -> Result<(), String> {
+        ensure_com_init();
+        unsafe {
+            let ep_vol = activate_endpoint_volume(device_id)?;
+            ep_vol
+                .SetMute(BOOL::from(muted), std::ptr::null())
+                .map_err(|e| format!("SetMute failed: {e}"))
+        }
+    }
 }
 
 #[implement(IMMNotificationClient)]
@@ -348,7 +400,11 @@ struct EndpointCallback {
 }
 
 impl IMMNotificationClient_Impl for EndpointCallback_Impl {
-    fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> windows::core::Result<()> {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> windows::core::Result<()> {
         let _ = self.tx.send(BackendEvent::AudioDevicesChanged);
         Ok(())
     }
@@ -400,7 +456,6 @@ pub fn spawn_audio_watcher(tx: UnboundedSender<BackendEvent>) {
             return;
         }
 
-        // Keep enumerator & callback alive for process lifetime using a standard message pump.
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -415,19 +470,28 @@ pub fn spawn_audio_watcher(tx: UnboundedSender<BackendEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{ProcessObserver, windows_process::WindowsProcessObserver};
+    use crate::platform::{windows_process::WindowsProcessObserver, ProcessObserver};
 
     #[test]
     fn windows_audio_and_process_smoke_check() {
         let backend = WindowsAudioBackend::new();
-        let snap = backend.list_devices().expect("list_devices must succeed on Windows");
+        let snap = backend
+            .list_devices()
+            .expect("list_devices must succeed on Windows");
 
         // Headless CI runners (e.g. GitHub Actions windows-latest) often lack audio hardware.
         if std::env::var_os("CI").is_none() || !snap.speakers.is_empty() {
             assert!(!snap.speakers.is_empty(), "expected at least 1 speaker");
-            assert!(snap.speakers[0].is_default, "first speaker must be active default");
+            assert!(
+                snap.speakers[0].is_default,
+                "first speaker must be active default"
+            );
             for s in &snap.speakers {
-                assert!(!s.name.is_empty() && s.name != "Unknown Audio Device", "bad name: {:?}", s);
+                assert!(
+                    !s.name.is_empty() && s.name != "Unknown Audio Device",
+                    "bad name: {:?}",
+                    s
+                );
             }
             backend
                 .set_default_device(AudioFlow::Render, &snap.speakers[0].id, true)
@@ -435,8 +499,14 @@ mod tests {
         }
 
         if std::env::var_os("CI").is_none() || !snap.microphones.is_empty() {
-            assert!(!snap.microphones.is_empty(), "expected at least 1 microphone");
-            assert!(snap.microphones[0].is_default, "first mic must be active default");
+            assert!(
+                !snap.microphones.is_empty(),
+                "expected at least 1 microphone"
+            );
+            assert!(
+                snap.microphones[0].is_default,
+                "first mic must be active default"
+            );
             backend
                 .set_default_device(AudioFlow::Capture, &snap.microphones[0].id, true)
                 .expect("set_default_device for active mic must succeed");

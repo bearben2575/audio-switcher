@@ -6,7 +6,7 @@ import {
   SceneRule,
   SceneTriggerMode,
 } from "../types";
-import { resolveDeviceLabel } from "./SchemesView";
+import { findSelectedDevice, resolveDeviceLabel } from "./SchemesView";
 import { ProcessPickerModal } from "./ProcessPickerModal";
 
 interface ScenesViewProps {
@@ -27,14 +27,18 @@ export function ScenesView({
   const [editing, setEditing] = useState<SceneRule | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [procInput, setProcInput] = useState("");
+  const [titleInput, setTitleInput] = useState("");
   const [showPicker, setShowPicker] = useState(false);
 
   const sorted = [...scenes].sort((a, b) => b.priority - a.priority);
 
   const openCreate = () => {
     const maxPrio = sorted.length > 0 ? sorted[0].priority + 10 : 100;
+    const firstOut = audio.speakers[0];
+    const firstIn = audio.microphones[0];
     setIsNew(true);
     setProcInput("");
+    setTitleInput("");
     setEditing({
       id: `scene-${Date.now()}`,
       name: "",
@@ -42,16 +46,29 @@ export function ScenesView({
       priority: maxPrio,
       triggerMode: "foregroundWindow",
       processNames: [],
-      outputKey: audio.speakers[0]?.hardwareKey || audio.speakers[0]?.id || null,
-      inputKey: audio.microphones[0]?.hardwareKey || audio.microphones[0]?.id || null,
+      windowTitleKeywords: [],
+      leaveDelaySecs: 0,
+      outputId: firstOut?.id ?? null,
+      outputKey: firstOut?.hardwareKey || firstOut?.id || null,
+      outputName: firstOut?.name ?? null,
+      inputId: firstIn?.id ?? null,
+      inputKey: firstIn?.hardwareKey || firstIn?.id || null,
+      inputName: firstIn?.name ?? null,
       syncCommRole: true,
+      outputVolume: null,
+      inputVolume: null,
     });
   };
 
   const openEdit = (scene: SceneRule) => {
     setIsNew(false);
     setProcInput("");
-    setEditing({ ...scene, processNames: [...scene.processNames] });
+    setTitleInput("");
+    setEditing({
+      ...scene,
+      processNames: [...scene.processNames],
+      windowTitleKeywords: [...(scene.windowTitleKeywords ?? [])],
+    });
   };
 
   const normalizeOrderAndSave = (ordered: SceneRule[]) => {
@@ -88,6 +105,19 @@ export function ScenesView({
     setProcInput("");
   };
 
+  const addTitleKeyword = (raw: string) => {
+    if (!editing) return;
+    const kw = raw.trim();
+    if (!kw) return;
+    if (!editing.windowTitleKeywords.some((k) => k.toLowerCase() === kw.toLowerCase())) {
+      setEditing({
+        ...editing,
+        windowTitleKeywords: [...editing.windowTitleKeywords, kw],
+      });
+    }
+    setTitleInput("");
+  };
+
   const handleSave = () => {
     if (!editing || !editing.name.trim()) return;
     const clean = { ...editing, name: editing.name.trim() };
@@ -98,11 +128,20 @@ export function ScenesView({
     setEditing(null);
   };
 
+  const selectedOutId = editing
+    ? findSelectedDevice(audio.speakers, editing.outputId, editing.outputKey, editing.outputName)?.id ??
+      ""
+    : "";
+  const selectedInId = editing
+    ? findSelectedDevice(audio.microphones, editing.inputId, editing.inputKey, editing.inputName)?.id ??
+      ""
+    : "";
+
   return (
     <div>
       <div className="section-header" style={{ marginBottom: 12 }}>
         <span className="section-title">
-          场景模式（越靠前优先级越高；默认仅窗口位于前台时生效，退出后还原默认方案）
+          场景模式（越靠前优先级越高；默认仅前台窗口生效，支持标题过滤与延迟还原）
         </span>
         <div style={{ display: "flex", gap: 6 }}>
           {status.mode.kind === "manualOverride" && (
@@ -122,7 +161,7 @@ export function ScenesView({
         <div className="empty-state">
           <div style={{ fontWeight: 600, marginBottom: 6 }}>还没有配置任何场景规则</div>
           <div style={{ fontSize: 12.5, marginBottom: 12 }}>
-            添加游戏或语音软件后，程序进入前台时会自动切换到预设耳机/音响，退出后自动还原。
+            添加游戏、会议或播放器后，切入前台会自动切换到预设耳机/音响并可选设置音量，退出后自动还原。
           </div>
           <button type="button" className="btn primary" onClick={openCreate}>
             <Plus size={13} />
@@ -146,7 +185,11 @@ export function ScenesView({
                       <span className="badge">已触发（被高优或手动覆盖）</span>
                     )}
                     <span className="badge muted">
-                      {s.triggerMode === "foregroundWindow" ? "仅前台窗口" : "后台运行即生效"}
+                      {s.triggerMode === "foregroundWindow"
+                        ? s.leaveDelaySecs > 0
+                          ? `仅前台 (延迟${s.leaveDelaySecs}s)`
+                          : "仅前台窗口"
+                        : "后台运行即生效"}
                     </span>
                   </div>
 
@@ -203,8 +246,17 @@ export function ScenesView({
                     监听进程：
                     {s.processNames.length > 0 ? s.processNames.join(", ") : "未设置"}
                   </span>
-                  <span>扬声器：{resolveDeviceLabel(audio.speakers, s.outputKey)}</span>
-                  <span>麦克风：{resolveDeviceLabel(audio.microphones, s.inputKey)}</span>
+                  {s.windowTitleKeywords && s.windowTitleKeywords.length > 0 && (
+                    <span>标题包含：{s.windowTitleKeywords.join(" / ")}</span>
+                  )}
+                  <span>
+                    扬声器：{resolveDeviceLabel(audio.speakers, s.outputId, s.outputKey, s.outputName)}
+                    {s.outputVolume !== null ? ` (${s.outputVolume}%)` : ""}
+                  </span>
+                  <span>
+                    麦克风：{resolveDeviceLabel(audio.microphones, s.inputId, s.inputKey, s.inputName)}
+                    {s.inputVolume !== null ? ` (${s.inputVolume}%)` : ""}
+                  </span>
                 </div>
               </div>
             );
@@ -228,7 +280,7 @@ export function ScenesView({
                 <input
                   className="input"
                   value={editing.name}
-                  placeholder="例如：FPS 游戏模式 / 腾讯会议"
+                  placeholder="例如：FPS 游戏模式 / 网页看剧"
                   onChange={(e) => setEditing({ ...editing, name: e.target.value })}
                 />
               </div>
@@ -254,6 +306,25 @@ export function ScenesView({
                   ))}
                 </div>
               </div>
+
+              {editing.triggerMode === "foregroundWindow" && (
+                <div>
+                  <label className="field-label">离开前台延迟还原（防切出去回消息误恢复）</label>
+                  <select
+                    className="select"
+                    value={editing.leaveDelaySecs}
+                    onChange={(e) =>
+                      setEditing({ ...editing, leaveDelaySecs: Number(e.target.value) })
+                    }
+                  >
+                    <option value={0}>立即还原（0 秒）</option>
+                    <option value={3}>延迟 3 秒还原</option>
+                    <option value={5}>延迟 5 秒还原</option>
+                    <option value={10}>延迟 10 秒还原</option>
+                    <option value={30}>延迟 30 秒还原</option>
+                  </select>
+                </div>
+              )}
 
               <div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -313,17 +384,73 @@ export function ScenesView({
               </div>
 
               <div>
+                <label className="field-label">
+                  窗口标题关键字过滤（可选，留空匹配该程序全部窗口）
+                </label>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="input"
+                    value={titleInput}
+                    placeholder="例如：哔哩哔哩、腾讯会议"
+                    onChange={(e) => setTitleInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addTitleKeyword(titleInput);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => addTitleKeyword(titleInput)}
+                  >
+                    添加
+                  </button>
+                </div>
+                {editing.windowTitleKeywords.length > 0 && (
+                  <div className="chip-list">
+                    {editing.windowTitleKeywords.map((kw) => (
+                      <span key={kw} className="chip">
+                        {kw}
+                        <button
+                          type="button"
+                          className="chip-remove"
+                          onClick={() =>
+                            setEditing({
+                              ...editing,
+                              windowTitleKeywords: editing.windowTitleKeywords.filter(
+                                (x) => x !== kw
+                              ),
+                            })
+                          }
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
                 <label className="field-label">切换扬声器（输出）</label>
                 <select
                   className="select"
-                  value={editing.outputKey ?? ""}
-                  onChange={(e) =>
-                    setEditing({ ...editing, outputKey: e.target.value || null })
-                  }
+                  value={selectedOutId}
+                  onChange={(e) => {
+                    const dev = audio.speakers.find((d) => d.id === e.target.value);
+                    setEditing({
+                      ...editing,
+                      outputId: dev?.id ?? null,
+                      outputKey: dev ? dev.hardwareKey || dev.id : null,
+                      outputName: dev?.name ?? null,
+                    });
+                  }}
                 >
                   <option value="">保持当前扬声器不变</option>
                   {audio.speakers.map((d) => (
-                    <option key={d.id} value={d.hardwareKey || d.id}>
+                    <option key={d.id} value={d.id}>
                       {d.name}
                     </option>
                   ))}
@@ -331,21 +458,103 @@ export function ScenesView({
               </div>
 
               <div>
+                <div className="setting-row" style={{ padding: 0, borderBottom: "none" }}>
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    进入场景时预设扬声器音量
+                  </label>
+                  <button
+                    type="button"
+                    className={`switch ${editing.outputVolume !== null ? "on" : ""}`}
+                    onClick={() =>
+                      setEditing({
+                        ...editing,
+                        outputVolume:
+                          editing.outputVolume === null
+                            ? audio.speakers.find((d) => d.id === selectedOutId)?.volumePercent ?? 40
+                            : null,
+                      })
+                    }
+                  >
+                    <span className="switch-knob" />
+                  </button>
+                </div>
+                {editing.outputVolume !== null && (
+                  <div className="vol-inline" style={{ marginTop: 8 }}>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={editing.outputVolume}
+                      style={{ flex: 1 }}
+                      onChange={(e) =>
+                        setEditing({ ...editing, outputVolume: Number(e.target.value) })
+                      }
+                    />
+                    <span className="vol-num">{editing.outputVolume}%</span>
+                  </div>
+                )}
+              </div>
+
+              <div>
                 <label className="field-label">切换麦克风（输入）</label>
                 <select
                   className="select"
-                  value={editing.inputKey ?? ""}
-                  onChange={(e) =>
-                    setEditing({ ...editing, inputKey: e.target.value || null })
-                  }
+                  value={selectedInId}
+                  onChange={(e) => {
+                    const dev = audio.microphones.find((d) => d.id === e.target.value);
+                    setEditing({
+                      ...editing,
+                      inputId: dev?.id ?? null,
+                      inputKey: dev ? dev.hardwareKey || dev.id : null,
+                      inputName: dev?.name ?? null,
+                    });
+                  }}
                 >
                   <option value="">保持当前麦克风不变</option>
                   {audio.microphones.map((d) => (
-                    <option key={d.id} value={d.hardwareKey || d.id}>
+                    <option key={d.id} value={d.id}>
                       {d.name}
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <div className="setting-row" style={{ padding: 0, borderBottom: "none" }}>
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    进入场景时预设麦克风音量
+                  </label>
+                  <button
+                    type="button"
+                    className={`switch ${editing.inputVolume !== null ? "on" : ""}`}
+                    onClick={() =>
+                      setEditing({
+                        ...editing,
+                        inputVolume:
+                          editing.inputVolume === null
+                            ? audio.microphones.find((d) => d.id === selectedInId)?.volumePercent ?? 80
+                            : null,
+                      })
+                    }
+                  >
+                    <span className="switch-knob" />
+                  </button>
+                </div>
+                {editing.inputVolume !== null && (
+                  <div className="vol-inline" style={{ marginTop: 8 }}>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={editing.inputVolume}
+                      style={{ flex: 1 }}
+                      onChange={(e) =>
+                        setEditing({ ...editing, inputVolume: Number(e.target.value) })
+                      }
+                    />
+                    <span className="vol-num">{editing.inputVolume}%</span>
+                  </div>
+                )}
               </div>
 
               <div className="setting-row" style={{ padding: "8px 0 0", borderBottom: "none" }}>

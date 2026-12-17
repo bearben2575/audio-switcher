@@ -2,8 +2,6 @@ use crate::core::model::{AudioFlow, AudioSnapshot, ProcessInfo};
 use crate::platform::{AudioBackend, ProcessObserver, ProcessSnapshot};
 
 /// Placeholder macOS backend implementing the shared cross-platform traits.
-/// When porting to macOS, implement CoreAudio (`AudioObjectGetPropertyData` /
-/// `AudioObjectSetPropertyData`) and `NSWorkspace` running-application observation here.
 pub struct MacosAudioBackend;
 
 impl AudioBackend for MacosAudioBackend {
@@ -19,20 +17,38 @@ impl AudioBackend for MacosAudioBackend {
     ) -> Result<(), String> {
         Err("macOS CoreAudio backend not yet compiled on this platform".into())
     }
+
+    fn set_endpoint_volume(&self, _device_id: &str, _volume_percent: u8) -> Result<(), String> {
+        Err("macOS CoreAudio backend not yet compiled on this platform".into())
+    }
+
+    fn set_endpoint_mute(&self, _device_id: &str, _muted: bool) -> Result<(), String> {
+        Err("macOS CoreAudio backend not yet compiled on this platform".into())
+    }
 }
 
 pub struct MacosProcessObserver;
 
 impl ProcessObserver for MacosProcessObserver {
-    fn snapshot_for_eval(&self, _need_process_scan: bool, _need_full_paths: bool) -> ProcessSnapshot {
+    fn snapshot_for_eval(
+        &self,
+        _need_process_scan: bool,
+        _need_full_paths: bool,
+        _need_titles: bool,
+    ) -> ProcessSnapshot {
         ProcessSnapshot {
             running_processes: Vec::new(),
             effective_foreground_pid: None,
             effective_foreground_name: None,
+            effective_foreground_title: None,
         }
     }
 
     fn list_for_picker(&self) -> Vec<ProcessInfo> {
         Vec::new()
+    }
+
+    fn is_remote_session(&self) -> bool {
+        false
     }
 }

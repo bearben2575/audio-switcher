@@ -718,3 +718,23 @@ body,
   border: 1px dashed var(--border-strong);
   border-radius: 14px;
 }
+
+.vol-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vol-slider {
+  width: 78px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.vol-num {
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 32px;
+  text-align: right;
+}

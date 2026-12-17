@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Layers, RotateCcw, Settings as SettingsIcon, Sliders, Speaker } from "lucide-react";
 import {
   AppSettings,
@@ -67,6 +68,27 @@ export function App() {
     }
   };
 
+  const handleSetVolume = async (deviceId: string, volumePercent: number) => {
+    try {
+      const next = await invoke<AppStatePayload>("set_device_volume", {
+        deviceId,
+        volumePercent,
+      });
+      setState(next);
+    } catch (err) {
+      showBanner("error", String(err));
+    }
+  };
+
+  const handleToggleMicMute = async () => {
+    try {
+      const next = await invoke<AppStatePayload>("toggle_active_mic_mute");
+      setState(next);
+    } catch (err) {
+      showBanner("error", String(err));
+    }
+  };
+
   const handleActivateScheme = async (schemeId: string) => {
     try {
       const next = await invoke<AppStatePayload>("activate_scheme", { schemeId });
@@ -114,8 +136,51 @@ export function App() {
     }
   };
 
+  const handleOpenConfigDir = async () => {
+    try {
+      await invoke("open_config_dir");
+    } catch (err) {
+      showBanner("error", String(err));
+    }
+  };
+
+  const handleExportConfig = async () => {
+    try {
+      const file = await saveDialog({
+        defaultPath: "audio-switcher-config.json",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (typeof file === "string" && file) {
+        await invoke("export_config_file", { path: file });
+        showBanner("info", "配置已成功导出备份");
+      }
+    } catch (err) {
+      showBanner("error", String(err));
+    }
+  };
+
+  const handleImportConfig = async () => {
+    try {
+      const file = await openDialog({
+        multiple: false,
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (typeof file === "string" && file) {
+        const next = await invoke<AppStatePayload>("import_config_file", { path: file });
+        setState(next);
+        showBanner("info", "配置已导入并立即应用");
+      }
+    } catch (err) {
+      showBanner("error", String(err));
+    }
+  };
+
   const isScene = state?.status.activeSourceKind === "scene";
+  const isManual = state?.status.activeSourceKind === "manual";
   const isOverride = state?.status.mode.kind === "manualOverride";
+  const isRemoteBlocked = Boolean(
+    state?.status.remoteSessionActive && state?.config.settings.remoteGuardEnabled
+  );
 
   return (
     <div className="app-shell">
@@ -123,7 +188,7 @@ export function App() {
         <div className="status-cluster">
           <div
             className={`status-pill ${isScene ? "is-scene" : ""} ${
-              isOverride ? "is-override" : ""
+              isOverride || state?.status.scenesPaused || isRemoteBlocked ? "is-override" : ""
             }`}
             title={state?.status.activeSourceName}
           >
@@ -131,15 +196,21 @@ export function App() {
             <span>
               {!state
                 ? "正在读取系统音频..."
+                : state.status.scenesPaused
+                ? `已暂停场景 · ${state.status.activeSourceName}`
+                : isRemoteBlocked
+                ? `远程保护 · ${state.status.currentOutputName}`
                 : isScene
                 ? `场景生效 · ${state.status.activeSourceName}`
                 : isOverride
                 ? `方案接管 · ${state.status.activeSourceName}`
+                : isManual
+                ? `手动设备 · ${state.status.activeSourceName}`
                 : `默认方案 · ${state.status.activeSourceName}`}
             </span>
           </div>
 
-          {state && isOverride && (
+          {state && isOverride && !state.status.scenesPaused && (
             <button
               type="button"
               className="btn compact"
@@ -204,6 +275,8 @@ export function App() {
           <DevicesView
             audio={state.audio}
             onSelectDevice={handleSelectDevice}
+            onSetVolume={handleSetVolume}
+            onToggleMicMute={handleToggleMicMute}
             onRefresh={() =>
               invoke<AppStatePayload>("get_app_state").then(setState).catch(() => {})
             }
@@ -234,6 +307,9 @@ export function App() {
             settings={state.config.settings}
             schemes={state.config.schemes}
             onSaveSettings={handleSaveSettings}
+            onOpenConfigDir={handleOpenConfigDir}
+            onExportConfig={handleExportConfig}
+            onImportConfig={handleImportConfig}
           />
         )}
       </main>

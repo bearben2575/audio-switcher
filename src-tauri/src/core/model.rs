@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AudioFlow {
@@ -17,6 +21,10 @@ pub struct AudioDevice {
     pub is_default: bool,
     pub is_comm_default: bool,
     pub is_virtual: bool,
+    #[serde(default)]
+    pub volume_percent: Option<u8>,
+    #[serde(default)]
+    pub is_muted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,9 +49,21 @@ pub struct Scheme {
     pub id: String,
     pub name: String,
     pub is_builtin: bool,
+    #[serde(default)]
+    pub output_id: Option<String>,
     pub output_key: Option<String>,
+    #[serde(default)]
+    pub output_name: Option<String>,
+    #[serde(default)]
+    pub input_id: Option<String>,
     pub input_key: Option<String>,
+    #[serde(default)]
+    pub input_name: Option<String>,
     pub sync_comm_role: bool,
+    #[serde(default)]
+    pub output_volume: Option<u8>,
+    #[serde(default)]
+    pub input_volume: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,12 +90,28 @@ pub struct SceneRule {
     pub priority: i32,
     pub trigger_mode: SceneTriggerMode,
     pub process_names: Vec<String>,
+    #[serde(default)]
+    pub window_title_keywords: Vec<String>,
+    #[serde(default)]
+    pub leave_delay_secs: u32,
+    #[serde(default)]
+    pub output_id: Option<String>,
     pub output_key: Option<String>,
+    #[serde(default)]
+    pub output_name: Option<String>,
+    #[serde(default)]
+    pub input_id: Option<String>,
     pub input_key: Option<String>,
+    #[serde(default)]
+    pub input_name: Option<String>,
     pub sync_comm_role: bool,
+    #[serde(default)]
+    pub output_volume: Option<u8>,
+    #[serde(default)]
+    pub input_volume: Option<u8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub notifications_enabled: bool,
@@ -83,6 +119,16 @@ pub struct AppSettings {
     pub default_scheme_id: String,
     pub launch_at_startup: bool,
     pub minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    pub scenes_paused: bool,
+    #[serde(default = "default_true")]
+    pub remote_guard_enabled: bool,
+    #[serde(default)]
+    pub hotkey_cycle_schemes: Option<String>,
+    #[serde(default)]
+    pub hotkey_switch_to_scene: Option<String>,
+    #[serde(default)]
+    pub hotkey_toggle_mic_mute: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -93,6 +139,11 @@ impl Default for AppSettings {
             default_scheme_id: "builtin-speaker".to_string(),
             launch_at_startup: false,
             minimize_to_tray_on_close: true,
+            scenes_paused: false,
+            remote_guard_enabled: true,
+            hotkey_cycle_schemes: None,
+            hotkey_switch_to_scene: None,
+            hotkey_toggle_mic_mute: None,
         }
     }
 }
@@ -126,6 +177,12 @@ pub struct EffectiveStatus {
     pub matched_scene_ids: Vec<String>,
     pub current_output_name: String,
     pub current_input_name: String,
+    #[serde(default)]
+    pub active_mic_muted: bool,
+    #[serde(default)]
+    pub remote_session_active: bool,
+    #[serde(default)]
+    pub scenes_paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

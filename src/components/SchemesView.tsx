@@ -1,25 +1,57 @@
 import { useState } from "react";
-import { Plus, Pencil, Trash2, Play, Star } from "lucide-react";
+import { Pencil, Play, Plus, Star, Trash2 } from "lucide-react";
 import { AudioDevice, AudioSnapshot, Scheme } from "../types";
 
 interface SchemesViewProps {
   schemes: Scheme[];
   audio: AudioSnapshot;
   activeSchemeId: string;
-  activeSourceKind: "scene" | "scheme";
+  activeSourceKind: "scene" | "scheme" | "manual";
   defaultSchemeId: string;
   onActivate: (id: string) => void;
   onSetDefault: (id: string) => void;
   onSaveSchemes: (schemes: Scheme[]) => void;
 }
 
-export function resolveDeviceLabel(devices: AudioDevice[], key: string | null): string {
-  if (!key) return "保持当前不变";
-  const upper = key.toUpperCase();
-  const found =
-    devices.find((d) => d.hardwareKey && d.hardwareKey.toUpperCase().startsWith(upper)) ??
-    devices.find((d) => d.id === key);
-  return found ? found.name : `离线设备 (${key})`;
+export function findSelectedDevice(
+  devices: AudioDevice[],
+  id: string | null,
+  key: string | null,
+  name: string | null
+): AudioDevice | undefined {
+  if (id) {
+    const byId = devices.find((d) => d.id === id);
+    if (byId) return byId;
+  }
+  if (key) {
+    const upper = key.toUpperCase();
+    if (name) {
+      const byKeyName = devices.find(
+        (d) =>
+          d.hardwareKey &&
+          d.hardwareKey.toUpperCase().startsWith(upper) &&
+          d.name === name
+      );
+      if (byKeyName) return byKeyName;
+    }
+    const byKey =
+      devices.find((d) => d.hardwareKey && d.hardwareKey.toUpperCase().startsWith(upper)) ??
+      devices.find((d) => d.id === key);
+    if (byKey) return byKey;
+  }
+  return undefined;
+}
+
+export function resolveDeviceLabel(
+  devices: AudioDevice[],
+  id: string | null,
+  key: string | null,
+  name: string | null
+): string {
+  if (!id && !key) return "保持当前不变";
+  const found = findSelectedDevice(devices, id, key, name);
+  if (found) return found.name;
+  return `离线设备 (${name || key || id})`;
 }
 
 export function SchemesView({
@@ -36,14 +68,22 @@ export function SchemesView({
   const [isNew, setIsNew] = useState(false);
 
   const openCreate = () => {
+    const firstOut = audio.speakers[0];
+    const firstIn = audio.microphones[0];
     setIsNew(true);
     setEditing({
       id: `scheme-${Date.now()}`,
       name: "",
       isBuiltin: false,
-      outputKey: audio.speakers[0]?.hardwareKey || audio.speakers[0]?.id || null,
-      inputKey: audio.microphones[0]?.hardwareKey || audio.microphones[0]?.id || null,
+      outputId: firstOut?.id ?? null,
+      outputKey: firstOut?.hardwareKey || firstOut?.id || null,
+      outputName: firstOut?.name ?? null,
+      inputId: firstIn?.id ?? null,
+      inputKey: firstIn?.hardwareKey || firstIn?.id || null,
+      inputName: firstIn?.name ?? null,
       syncCommRole: true,
+      outputVolume: null,
+      inputVolume: null,
     });
   };
 
@@ -62,16 +102,20 @@ export function SchemesView({
     setEditing(null);
   };
 
-  const handleDelete = (id: string) => {
-    if (schemes.length <= 1) return;
-    onSaveSchemes(schemes.filter((s) => s.id !== id));
-  };
+  const selectedOutId = editing
+    ? findSelectedDevice(audio.speakers, editing.outputId, editing.outputKey, editing.outputName)?.id ??
+      ""
+    : "";
+  const selectedInId = editing
+    ? findSelectedDevice(audio.microphones, editing.inputId, editing.inputKey, editing.inputName)?.id ??
+      ""
+    : "";
 
   return (
     <div>
       <div className="section-header" style={{ marginBottom: 12 }}>
         <span className="section-title">
-          音频方案（预设 3 套，支持自定义扩展；场景触发时若手动切方案则临时接管）
+          音频方案（预设 3 套，支持自定义扩展与可选自动音量；场景触发时若手动切方案则临时接管）
         </span>
         <button type="button" className="btn primary compact" onClick={openCreate}>
           <Plus size={13} />
@@ -124,7 +168,7 @@ export function SchemesView({
                     type="button"
                     className="btn icon-btn danger"
                     disabled={schemes.length <= 1}
-                    onClick={() => handleDelete(s.id)}
+                    onClick={() => onSaveSchemes(schemes.filter((x) => x.id !== s.id))}
                     title="删除"
                   >
                     <Trash2 size={13} />
@@ -132,8 +176,14 @@ export function SchemesView({
                 </div>
               </div>
               <div className="card-meta">
-                <span>扬声器：{resolveDeviceLabel(audio.speakers, s.outputKey)}</span>
-                <span>麦克风：{resolveDeviceLabel(audio.microphones, s.inputKey)}</span>
+                <span>
+                  扬声器：{resolveDeviceLabel(audio.speakers, s.outputId, s.outputKey, s.outputName)}
+                  {s.outputVolume !== null ? ` (${s.outputVolume}%)` : ""}
+                </span>
+                <span>
+                  麦克风：{resolveDeviceLabel(audio.microphones, s.inputId, s.inputKey, s.inputName)}
+                  {s.inputVolume !== null ? ` (${s.inputVolume}%)` : ""}
+                </span>
                 <span>通讯角色：{s.syncCommRole ? "同步切换" : "仅默认多媒体"}</span>
               </div>
             </div>
@@ -165,14 +215,20 @@ export function SchemesView({
                 <label className="field-label">扬声器（输出）</label>
                 <select
                   className="select"
-                  value={editing.outputKey ?? ""}
-                  onChange={(e) =>
-                    setEditing({ ...editing, outputKey: e.target.value || null })
-                  }
+                  value={selectedOutId}
+                  onChange={(e) => {
+                    const dev = audio.speakers.find((d) => d.id === e.target.value);
+                    setEditing({
+                      ...editing,
+                      outputId: dev?.id ?? null,
+                      outputKey: dev ? dev.hardwareKey || dev.id : null,
+                      outputName: dev?.name ?? null,
+                    });
+                  }}
                 >
                   <option value="">保持当前扬声器不变</option>
                   {audio.speakers.map((d) => (
-                    <option key={d.id} value={d.hardwareKey || d.id}>
+                    <option key={d.id} value={d.id}>
                       {d.name}
                     </option>
                   ))}
@@ -180,21 +236,103 @@ export function SchemesView({
               </div>
 
               <div>
+                <div className="setting-row" style={{ padding: 0, borderBottom: "none" }}>
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    切换后预设扬声器音量
+                  </label>
+                  <button
+                    type="button"
+                    className={`switch ${editing.outputVolume !== null ? "on" : ""}`}
+                    onClick={() =>
+                      setEditing({
+                        ...editing,
+                        outputVolume:
+                          editing.outputVolume === null
+                            ? audio.speakers.find((d) => d.id === selectedOutId)?.volumePercent ?? 40
+                            : null,
+                      })
+                    }
+                  >
+                    <span className="switch-knob" />
+                  </button>
+                </div>
+                {editing.outputVolume !== null && (
+                  <div className="vol-inline" style={{ marginTop: 8 }}>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={editing.outputVolume}
+                      style={{ flex: 1 }}
+                      onChange={(e) =>
+                        setEditing({ ...editing, outputVolume: Number(e.target.value) })
+                      }
+                    />
+                    <span className="vol-num">{editing.outputVolume}%</span>
+                  </div>
+                )}
+              </div>
+
+              <div>
                 <label className="field-label">麦克风（输入）</label>
                 <select
                   className="select"
-                  value={editing.inputKey ?? ""}
-                  onChange={(e) =>
-                    setEditing({ ...editing, inputKey: e.target.value || null })
-                  }
+                  value={selectedInId}
+                  onChange={(e) => {
+                    const dev = audio.microphones.find((d) => d.id === e.target.value);
+                    setEditing({
+                      ...editing,
+                      inputId: dev?.id ?? null,
+                      inputKey: dev ? dev.hardwareKey || dev.id : null,
+                      inputName: dev?.name ?? null,
+                    });
+                  }}
                 >
                   <option value="">保持当前麦克风不变</option>
                   {audio.microphones.map((d) => (
-                    <option key={d.id} value={d.hardwareKey || d.id}>
+                    <option key={d.id} value={d.id}>
                       {d.name}
                     </option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <div className="setting-row" style={{ padding: 0, borderBottom: "none" }}>
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    切换后预设麦克风音量
+                  </label>
+                  <button
+                    type="button"
+                    className={`switch ${editing.inputVolume !== null ? "on" : ""}`}
+                    onClick={() =>
+                      setEditing({
+                        ...editing,
+                        inputVolume:
+                          editing.inputVolume === null
+                            ? audio.microphones.find((d) => d.id === selectedInId)?.volumePercent ?? 80
+                            : null,
+                      })
+                    }
+                  >
+                    <span className="switch-knob" />
+                  </button>
+                </div>
+                {editing.inputVolume !== null && (
+                  <div className="vol-inline" style={{ marginTop: 8 }}>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={editing.inputVolume}
+                      style={{ flex: 1 }}
+                      onChange={(e) =>
+                        setEditing({ ...editing, inputVolume: Number(e.target.value) })
+                      }
+                    />
+                    <span className="vol-num">{editing.inputVolume}%</span>
+                  </div>
+                )}
               </div>
 
               <div className="setting-row" style={{ padding: "8px 0 0", borderBottom: "none" }}>

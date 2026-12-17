@@ -50,10 +50,43 @@ pub fn build_tray_menu(
     let show_item = MenuItem::with_id(app, "show", "打开 Audio Switcher", true, None::<&str>)?;
     let switch_scene_item =
         MenuItem::with_id(app, "switch_to_scene", "切回场景模式", true, None::<&str>)?;
+
+    let (paused, notif_on, mic_muted) = payload
+        .map(|s| {
+            (
+                s.config.settings.scenes_paused,
+                s.config.settings.notifications_enabled,
+                s.status.active_mic_muted,
+            )
+        })
+        .unwrap_or((false, true, false));
+
+    let pause_label = if paused {
+        "▶ 恢复场景自动监听"
+    } else {
+        "⏸ 暂停场景自动监听"
+    };
+    let pause_item = MenuItem::with_id(app, "toggle_pause", pause_label, true, None::<&str>)?;
+    let notif_label = if notif_on {
+        "✓ 切换系统通知：开"
+    } else {
+        "   切换系统通知：关"
+    };
+    let notif_item = MenuItem::with_id(app, "toggle_notifications", notif_label, true, None::<&str>)?;
+    let mic_label = if mic_muted {
+        "🎙 取消静音麦克风"
+    } else {
+        "🔇 静音当前麦克风"
+    };
+    let mic_item = MenuItem::with_id(app, "toggle_mic_mute", mic_label, true, None::<&str>)?;
+
     let sep1 = PredefinedMenuItem::separator(app)?;
     let menu = Menu::new(app)?;
     menu.append(&show_item)?;
     menu.append(&switch_scene_item)?;
+    menu.append(&pause_item)?;
+    menu.append(&mic_item)?;
+    menu.append(&notif_item)?;
     menu.append(&sep1)?;
 
     if let Some(state) = payload {
@@ -85,11 +118,24 @@ pub fn build_tray_menu(
 
 pub fn refresh_tray(app: &AppHandle<Wry>, payload: &AppStatePayload) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let mode_note = if payload.status.scenes_paused {
+            " [已暂停场景]"
+        } else if payload.status.remote_session_active && payload.config.settings.remote_guard_enabled {
+            " [远程保护中]"
+        } else {
+            ""
+        };
         let tip = format!(
-            "Audio Switcher\n{}\n输出: {}\n麦克风: {}",
+            "Audio Switcher{}\n{}\n输出: {}\n麦克风: {}{}",
+            mode_note,
             payload.status.active_source_name,
             payload.status.current_output_name,
-            payload.status.current_input_name
+            payload.status.current_input_name,
+            if payload.status.active_mic_muted {
+                " (已静音)"
+            } else {
+                ""
+            }
         );
         let _ = tray.set_tooltip(Some(tip));
         if let Ok(menu) = build_tray_menu(app, Some(payload)) {

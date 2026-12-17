@@ -8,6 +8,8 @@ export interface AudioDevice {
   isDefault: boolean;
   isCommDefault: boolean;
   isVirtual: boolean;
+  volumePercent: number | null;
+  isMuted: boolean;
 }
 
 export interface AudioSnapshot {
@@ -26,9 +28,15 @@ export interface Scheme {
   id: string;
   name: string;
   isBuiltin: boolean;
+  outputId: string | null;
   outputKey: string | null;
+  outputName: string | null;
+  inputId: string | null;
   inputKey: string | null;
+  inputName: string | null;
   syncCommRole: boolean;
+  outputVolume: number | null;
+  inputVolume: number | null;
 }
 
 export type SceneTriggerMode = "foregroundWindow" | "processRunning";
@@ -45,9 +53,17 @@ export interface SceneRule {
   priority: number;
   triggerMode: SceneTriggerMode;
   processNames: string[];
+  windowTitleKeywords: string[];
+  leaveDelaySecs: number;
+  outputId: string | null;
   outputKey: string | null;
+  outputName: string | null;
+  inputId: string | null;
   inputKey: string | null;
+  inputName: string | null;
   syncCommRole: boolean;
+  outputVolume: number | null;
+  inputVolume: number | null;
 }
 
 export interface AppSettings {
@@ -56,6 +72,11 @@ export interface AppSettings {
   defaultSchemeId: string;
   launchAtStartup: boolean;
   minimizeToTrayOnClose: boolean;
+  scenesPaused: boolean;
+  remoteGuardEnabled: boolean;
+  hotkeyCycleSchemes: string | null;
+  hotkeySwitchToScene: string | null;
+  hotkeyToggleMicMute: string | null;
 }
 
 export interface PersistedConfig {
@@ -71,12 +92,15 @@ export type RuntimeMode =
 
 export interface EffectiveStatus {
   mode: RuntimeMode;
-  activeSourceKind: "scene" | "scheme";
+  activeSourceKind: "scene" | "scheme" | "manual";
   activeSourceId: string | null;
   activeSourceName: string;
   matchedSceneIds: string[];
   currentOutputName: string;
   currentInputName: string;
+  activeMicMuted: boolean;
+  remoteSessionActive: boolean;
+  scenesPaused: boolean;
 }
 
 export interface AppStatePayload {
