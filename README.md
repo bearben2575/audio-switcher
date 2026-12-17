@@ -11,6 +11,8 @@
   <img alt="License" src="https://img.shields.io/badge/License-MIT-34C759?style=flat-square" />
 </p>
 
+> 🌐 **项目官网（Three.js 3D 交互展示）**：https://bearben2575.github.io/audio-switcher/
+
 ---
 
 ## 核心特性
