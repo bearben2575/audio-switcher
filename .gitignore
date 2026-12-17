@@ -1,0 +1,22 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local packaged releases
+packages/
+
+# Logs & local env
+*.log
+npm-debug.log*
+.env
+.env.*
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
