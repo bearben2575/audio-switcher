@@ -7,7 +7,8 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::core::arbiter::{
     evaluate_arbiter, evaluate_matching_scenes_with_holds, is_remote_audio_active,
-    pick_winning_scene, resolve_device, ActiveSource, SwitchToSceneResult,
+    pick_winning_scene, resolve_device, scheme_devices_online, scheme_input_target_label,
+    scheme_matches_audio, scheme_output_target_label, ActiveSource, SwitchToSceneResult,
 };
 use crate::core::model::{
     AppSettings, AppStatePayload, AudioFlow, AudioSnapshot, EffectiveStatus, PersistedConfig,
@@ -50,11 +51,14 @@ pub struct AppController {
     inner: Mutex<ControllerInner>,
 }
 
+const BOOT_RECONCILE_WINDOW_MS: u64 = 15_000;
+
 struct ControllerInner {
     config: PersistedConfig,
     runtime_mode: RuntimeMode,
     was_in_scene: bool,
     last_active_scene_id: Option<String>,
+    pending_boot_scheme_id: Option<String>,
     activation_seq: HashMap<String, u64>,
     hold_until_ms: HashMap<String, u64>,
     seq_counter: u64,
@@ -96,14 +100,24 @@ impl AppController {
         config: PersistedConfig,
         persist_to_disk: bool,
     ) -> Self {
-        let default_id = config.settings.default_scheme_id.clone();
-        let default_name = config
-            .schemes
-            .iter()
-            .find(|s| s.id == default_id)
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "默认方案".into());
         let minimize_flag = AtomicBool::new(config.settings.minimize_to_tray_on_close);
+        let mut inner = ControllerInner {
+            config,
+            runtime_mode: RuntimeMode::Auto,
+            was_in_scene: false,
+            last_active_scene_id: None,
+            pending_boot_scheme_id: None,
+            activation_seq: HashMap::new(),
+            hold_until_ms: HashMap::new(),
+            seq_counter: 0,
+            last_audio: initial_audio,
+            last_source: ActiveSource::ManualDevice,
+            last_source_name: String::new(),
+            last_matched_scenes: Vec::new(),
+            last_remote_active: false,
+            last_signature: None,
+        };
+        Self::reconcile_startup_source(&mut inner);
 
         Self {
             audio,
@@ -112,21 +126,136 @@ impl AppController {
             minimize_on_close: minimize_flag,
             loop_wakeup: Arc::new(Notify::new()),
             start_instant: Instant::now(),
-            inner: Mutex::new(ControllerInner {
-                config,
-                runtime_mode: RuntimeMode::Auto,
-                was_in_scene: false,
-                last_active_scene_id: None,
-                activation_seq: HashMap::new(),
-                hold_until_ms: HashMap::new(),
-                seq_counter: 0,
-                last_audio: initial_audio,
-                last_source: ActiveSource::Scheme(default_id),
-                last_source_name: default_name,
-                last_matched_scenes: Vec::new(),
-                last_remote_active: false,
-                last_signature: None,
-            }),
+            inner: Mutex::new(inner),
+        }
+    }
+
+    fn current_output_name(audio: &AudioSnapshot) -> Option<String> {
+        audio
+            .speakers
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.name.clone())
+    }
+
+    /// Aligns initial/startup active source with actual live OS audio endpoints.
+    /// Priority: persisted `active_scheme_id` (or `pending_boot_scheme_id`) -> `default_scheme_id` -> `ManualDevice`.
+    fn reconcile_startup_source(g: &mut ControllerInner) {
+        let preferred_id = g
+            .pending_boot_scheme_id
+            .clone()
+            .unwrap_or_else(|| g.config.active_scheme_id.clone());
+
+        if let Some(saved) = g
+            .config
+            .schemes
+            .iter()
+            .find(|s| s.id == preferred_id)
+            .cloned()
+        {
+            if scheme_matches_audio(&saved, &g.last_audio) {
+                g.config.active_scheme_id = saved.id.clone();
+                g.last_source = ActiveSource::Scheme(saved.id);
+                g.last_source_name = saved.name;
+                g.pending_boot_scheme_id = None;
+                return;
+            }
+            if !scheme_devices_online(&saved, &g.last_audio) {
+                g.pending_boot_scheme_id = Some(saved.id);
+            } else {
+                g.pending_boot_scheme_id = None;
+            }
+        } else {
+            g.pending_boot_scheme_id = None;
+        }
+
+        if let Some(def) = g
+            .config
+            .schemes
+            .iter()
+            .find(|s| s.id == g.config.settings.default_scheme_id)
+            .cloned()
+        {
+            if scheme_matches_audio(&def, &g.last_audio) {
+                g.config.active_scheme_id = def.id.clone();
+                g.last_source = ActiveSource::Scheme(def.id);
+                g.last_source_name = def.name;
+                return;
+            }
+        }
+
+        g.last_source = ActiveSource::ManualDevice;
+        g.last_source_name =
+            Self::current_output_name(&g.last_audio).unwrap_or_else(|| "未检测到输出设备".into());
+    }
+
+    /// Ensures displayed source remains truthful to `g.last_audio` whenever no scene is active.
+    fn sync_idle_source_with_audio(g: &mut ControllerInner, now_ms: u64) {
+        if g.was_in_scene {
+            return;
+        }
+
+        if now_ms <= BOOT_RECONCILE_WINDOW_MS {
+            if let Some(pending_id) = g.pending_boot_scheme_id.clone() {
+                if let Some(scheme) = g
+                    .config
+                    .schemes
+                    .iter()
+                    .find(|s| s.id == pending_id)
+                    .cloned()
+                {
+                    if scheme_matches_audio(&scheme, &g.last_audio) {
+                        g.config.active_scheme_id = scheme.id.clone();
+                        g.last_source = ActiveSource::Scheme(scheme.id);
+                        g.last_source_name = scheme.name;
+                        g.pending_boot_scheme_id = None;
+                        return;
+                    }
+                } else {
+                    g.pending_boot_scheme_id = None;
+                }
+            }
+        } else {
+            g.pending_boot_scheme_id = None;
+        }
+
+        match &g.last_source {
+            ActiveSource::Scheme(sid) => {
+                if let Some(scheme) = g.config.schemes.iter().find(|s| &s.id == sid).cloned() {
+                    if scheme_matches_audio(&scheme, &g.last_audio) {
+                        g.last_source_name = scheme.name;
+                        g.config.active_scheme_id = scheme.id;
+                        return;
+                    }
+                } else if let Some(def) = g
+                    .config
+                    .schemes
+                    .iter()
+                    .find(|s| s.id == g.config.settings.default_scheme_id)
+                    .cloned()
+                {
+                    if scheme_matches_audio(&def, &g.last_audio) {
+                        g.config.active_scheme_id = def.id.clone();
+                        g.last_source = ActiveSource::Scheme(def.id);
+                        g.last_source_name = def.name;
+                        return;
+                    }
+                }
+                g.last_source = ActiveSource::ManualDevice;
+                g.last_source_name = Self::current_output_name(&g.last_audio)
+                    .unwrap_or_else(|| "外部修改设备".into());
+            }
+            ActiveSource::ManualDevice => {
+                if let Some(name) = Self::current_output_name(&g.last_audio) {
+                    g.last_source_name = name;
+                }
+            }
+            ActiveSource::Scene(_) => {
+                // Only reached if exiting a scene was blocked from touching endpoints (e.g. remote guard).
+                g.last_source = ActiveSource::ManualDevice;
+                g.last_source_name = Self::current_output_name(&g.last_audio)
+                    .unwrap_or_else(|| "外部修改设备".into());
+            }
         }
     }
 
@@ -197,9 +326,11 @@ impl AppController {
     pub async fn get_state(&self) -> Result<AppStatePayload, String> {
         let audio = self.audio.list_devices()?;
         let os_remote = self.processes.is_remote_session();
+        let now_ms = self.now_ms();
         let mut guard = self.inner.lock().await;
         guard.last_audio = audio;
         guard.last_remote_active = is_remote_audio_active(&guard.last_audio, os_remote);
+        Self::sync_idle_source_with_audio(&mut guard, now_ms);
         Ok(Self::build_payload(&guard))
     }
 
@@ -208,6 +339,7 @@ impl AppController {
     pub async fn on_audio_devices_changed(&self) -> Result<(Option<AppStatePayload>, bool), String> {
         let fresh = self.audio.list_devices()?;
         let os_remote = self.processes.is_remote_session();
+        let now_ms = self.now_ms();
         let mut guard = self.inner.lock().await;
         let remote = is_remote_audio_active(&fresh, os_remote);
         let audio_diff = guard.last_audio != fresh || guard.last_remote_active != remote;
@@ -219,48 +351,7 @@ impl AppController {
         }
 
         // Detect external OS Sound panel change when idle so UI status stays truthful.
-        if !guard.was_in_scene {
-            let g = &mut *guard;
-            let cur_out = g.last_audio.speakers.iter().find(|d| d.is_default);
-            let cur_out_id = cur_out.map(|d| d.id.clone());
-            let cur_out_name = cur_out.map(|d| d.name.clone());
-            let cur_in_id = g
-                .last_audio
-                .microphones
-                .iter()
-                .find(|d| d.is_default)
-                .map(|d| d.id.clone());
-
-            if let ActiveSource::Scheme(ref sid) = g.last_source {
-                if let Some(scheme) = g.config.schemes.iter().find(|s| &s.id == sid).cloned() {
-                    let expected_out = resolve_device(
-                        &g.last_audio.speakers,
-                        scheme.output_id.as_deref(),
-                        scheme.output_key.as_deref(),
-                        scheme.output_name.as_deref(),
-                    );
-                    let expected_in = resolve_device(
-                        &g.last_audio.microphones,
-                        scheme.input_id.as_deref(),
-                        scheme.input_key.as_deref(),
-                        scheme.input_name.as_deref(),
-                    );
-                    let out_mismatch =
-                        expected_out.map(|d| d.id.as_str()) != cur_out_id.as_deref();
-                    let in_mismatch =
-                        expected_in.map(|d| d.id.as_str()) != cur_in_id.as_deref();
-                    if out_mismatch || in_mismatch {
-                        g.last_source = ActiveSource::ManualDevice;
-                        g.last_source_name =
-                            cur_out_name.unwrap_or_else(|| "外部修改设备".into());
-                    }
-                }
-            } else if matches!(g.last_source, ActiveSource::ManualDevice) {
-                if let Some(name) = cur_out_name {
-                    g.last_source_name = name;
-                }
-            }
-        }
+        Self::sync_idle_source_with_audio(&mut guard, now_ms);
 
         let should_reeval = !guard.config.settings.scenes_paused
             && guard
@@ -398,19 +489,33 @@ impl AppController {
             }
         }
 
+        let prev_active_scheme_id = g.config.active_scheme_id.clone();
         g.runtime_mode = outcome.runtime_mode.clone();
-        g.config.active_scheme_id = outcome.active_scheme_id.clone();
         g.was_in_scene = is_scene_now;
         g.last_active_scene_id = match &outcome.source {
             ActiveSource::Scene(id) => Some(id.clone()),
             _ => None,
         };
         g.last_matched_scenes = outcome.matched_scene_ids.clone();
+        g.last_audio = audio;
         if should_apply_endpoints || is_scene_now {
+            if is_scene_now {
+                g.pending_boot_scheme_id = None;
+            }
+            g.config.active_scheme_id = outcome.active_scheme_id.clone();
             g.last_source = outcome.source.clone();
             g.last_source_name = outcome.source_name.clone();
+            if self.persist_to_disk
+                && !is_scene_now
+                && g.config.active_scheme_id != prev_active_scheme_id
+            {
+                let _ = save_config(&g.config);
+            }
+        } else if reason == EvalReason::Startup {
+            Self::reconcile_startup_source(g);
+        } else {
+            Self::sync_idle_source_with_audio(g, now_ms);
         }
-        g.last_audio = audio;
 
         let state_changed = Self::mark_signature(g);
 
@@ -479,6 +584,7 @@ impl AppController {
             self.loop_wakeup.notify_one();
         }
         g.was_in_scene = false;
+        g.pending_boot_scheme_id = None;
         g.last_active_scene_id = None;
         g.hold_until_ms.clear();
         g.last_matched_scenes = matched_ids;
@@ -583,24 +689,67 @@ impl AppController {
 
     pub async fn activate_scheme(&self, scheme_id: &str) -> Result<EvalEffect, String> {
         let audio = self.audio.list_devices()?;
-        let (need_scan, need_paths, need_titles) = {
+        let (need_scan, need_paths, need_titles, scheme) = {
             let guard = self.inner.lock().await;
-            Self::scan_flags(&guard.config, &guard.runtime_mode)
+            let scheme = guard
+                .config
+                .schemes
+                .iter()
+                .find(|s| s.id == scheme_id)
+                .cloned()
+                .ok_or_else(|| format!("未找到方案: {scheme_id}"))?;
+            let (s, p, t) = Self::scan_flags(&guard.config, &guard.runtime_mode);
+            (s, p, t, scheme)
         };
+
+        let out_dev = resolve_device(
+            &audio.speakers,
+            scheme.output_id.as_deref(),
+            scheme.output_key.as_deref(),
+            scheme.output_name.as_deref(),
+        )
+        .cloned();
+        let in_dev = resolve_device(
+            &audio.microphones,
+            scheme.input_id.as_deref(),
+            scheme.input_key.as_deref(),
+            scheme.input_name.as_deref(),
+        )
+        .cloned();
+
+        if out_dev.is_none() {
+            if let Some(label) = scheme_output_target_label(&scheme) {
+                return Err(format!("方案「{}」配置的扬声器当前未连接：{label}", scheme.name));
+            }
+        }
+        if in_dev.is_none() {
+            if let Some(label) = scheme_input_target_label(&scheme) {
+                return Err(format!("方案「{}」配置的麦克风当前未连接：{label}", scheme.name));
+            }
+        }
+
+        if let Some(ref d) = out_dev {
+            self.audio
+                .set_default_device(AudioFlow::Render, &d.id, scheme.sync_comm_role)?;
+        }
+        if let Some(ref d) = in_dev {
+            self.audio
+                .set_default_device(AudioFlow::Capture, &d.id, scheme.sync_comm_role)?;
+        }
+        self.apply_volumes_if_set(
+            out_dev.as_ref().map(|d| d.id.as_str()),
+            scheme.output_volume,
+            in_dev.as_ref().map(|d| d.id.as_str()),
+            scheme.input_volume,
+        );
+
+        let refreshed = self.audio.list_devices()?;
         let procs = self
             .processes
             .snapshot_for_eval(need_scan, need_paths, need_titles);
         let now_ms = self.now_ms();
 
         let mut guard = self.inner.lock().await;
-        let scheme = guard
-            .config
-            .schemes
-            .iter()
-            .find(|s| s.id == scheme_id)
-            .cloned()
-            .ok_or_else(|| format!("未找到方案: {scheme_id}"))?;
-
         let g = &mut *guard;
         let matched = evaluate_matching_scenes_with_holds(
             &g.config.scenes,
@@ -621,51 +770,18 @@ impl AppController {
             g.runtime_mode = RuntimeMode::Auto;
         }
         g.config.active_scheme_id = scheme.id.clone();
+        g.pending_boot_scheme_id = None;
         g.was_in_scene = false;
         g.last_active_scene_id = None;
         g.hold_until_ms.clear();
         g.last_matched_scenes = matched_ids;
         g.last_source = ActiveSource::Scheme(scheme.id.clone());
         g.last_source_name = scheme.name.clone();
+        g.last_audio = refreshed;
         if self.persist_to_disk {
             let _ = save_config(&g.config);
         }
-
-        let out_dev = resolve_device(
-            &audio.speakers,
-            scheme.output_id.as_deref(),
-            scheme.output_key.as_deref(),
-            scheme.output_name.as_deref(),
-        )
-        .cloned();
-        let in_dev = resolve_device(
-            &audio.microphones,
-            scheme.input_id.as_deref(),
-            scheme.input_key.as_deref(),
-            scheme.input_name.as_deref(),
-        )
-        .cloned();
-        drop(guard);
-
-        if let Some(ref d) = out_dev {
-            self.audio
-                .set_default_device(AudioFlow::Render, &d.id, scheme.sync_comm_role)?;
-        }
-        if let Some(ref d) = in_dev {
-            self.audio
-                .set_default_device(AudioFlow::Capture, &d.id, scheme.sync_comm_role)?;
-        }
-        self.apply_volumes_if_set(
-            out_dev.as_ref().map(|d| d.id.as_str()),
-            scheme.output_volume,
-            in_dev.as_ref().map(|d| d.id.as_str()),
-            scheme.input_volume,
-        );
-
-        let refreshed = self.audio.list_devices()?;
-        let mut guard = self.inner.lock().await;
-        guard.last_audio = refreshed;
-        let state_changed = Self::mark_signature(&mut guard);
+        let state_changed = Self::mark_signature(g);
 
         let notification = if guard.config.settings.notifications_enabled {
             Some((
@@ -795,8 +911,10 @@ impl AppController {
         if schemes.is_empty() {
             return Err("至少需要保留一个方案".into());
         }
+        let now_ms = self.now_ms();
         let mut guard = self.inner.lock().await;
         guard.config.schemes = schemes;
+        guard.pending_boot_scheme_id = None;
         if !guard
             .config
             .schemes
@@ -813,6 +931,7 @@ impl AppController {
         {
             guard.config.active_scheme_id = guard.config.settings.default_scheme_id.clone();
         }
+        Self::sync_idle_source_with_audio(&mut guard, now_ms);
         if self.persist_to_disk {
             save_config(&guard.config)?;
         }
@@ -879,7 +998,9 @@ impl AppController {
             let mut guard = self.inner.lock().await;
             guard.config = imported;
             guard.runtime_mode = RuntimeMode::Auto;
+            guard.pending_boot_scheme_id = None;
             guard.hold_until_ms.clear();
+            Self::reconcile_startup_source(&mut guard);
             if self.persist_to_disk {
                 save_config(&guard.config)?;
             }
@@ -1196,5 +1317,252 @@ mod tests {
         let ext_payload = ext_payload.unwrap();
         assert_eq!(ext_payload.status.active_source_kind, "manual");
         assert_eq!(ext_payload.status.active_source_name, "Headset");
+    }
+
+    #[tokio::test]
+    async fn startup_reconciles_persisted_headset_and_external_device_truthfully() {
+        // Case 1: Reboot when Windows is on Headset and persisted active_scheme_id is builtin-headset
+        let audio = Arc::new(MockAudio {
+            snapshot: std::sync::Mutex::new(AudioSnapshot {
+                speakers: vec![
+                    AudioDevice {
+                        id: "hs-1".into(),
+                        hardware_key: "USB\\VID_2D99&PID_0028".into(),
+                        name: "G5Plus (2- HECATE G5 Plus)".into(),
+                        flow: AudioFlow::Render,
+                        is_default: true,
+                        is_comm_default: true,
+                        is_virtual: false,
+                        volume_percent: Some(50),
+                        is_muted: false,
+                    },
+                    AudioDevice {
+                        id: "spk-1".into(),
+                        hardware_key: "USB\\VID_35BB&PID_B001".into(),
+                        name: "G1500 (HECATE G1500 BAR)".into(),
+                        flow: AudioFlow::Render,
+                        is_default: false,
+                        is_comm_default: false,
+                        is_virtual: false,
+                        volume_percent: Some(50),
+                        is_muted: false,
+                    },
+                ],
+                microphones: vec![
+                    AudioDevice {
+                        id: "mic-2".into(),
+                        hardware_key: "USB\\VID_2D99&PID_0028".into(),
+                        name: "InG5Plus (2- HECATE G5 Plus)".into(),
+                        flow: AudioFlow::Capture,
+                        is_default: true,
+                        is_comm_default: true,
+                        is_virtual: false,
+                        volume_percent: Some(80),
+                        is_muted: false,
+                    },
+                    AudioDevice {
+                        id: "mic-1".into(),
+                        hardware_key: "USB\\VID_35BB&PID_B001".into(),
+                        name: "InG1500 (HECATE G1500 BAR)".into(),
+                        flow: AudioFlow::Capture,
+                        is_default: false,
+                        is_comm_default: false,
+                        is_virtual: false,
+                        volume_percent: Some(80),
+                        is_muted: false,
+                    },
+                ],
+            }),
+        });
+        let procs = Arc::new(MockProcs {
+            snapshot: std::sync::Mutex::new(ProcessSnapshot {
+                running_processes: vec![],
+                effective_foreground_pid: None,
+                effective_foreground_name: None,
+                effective_foreground_title: None,
+            }),
+        });
+        let mut cfg = crate::core::store::default_config(&audio.list_devices().unwrap());
+        cfg.active_scheme_id = "builtin-headset".into();
+        let ctrl = AppController::new_in_memory(audio.clone(), procs.clone(), cfg.clone());
+
+        let startup_eff = ctrl.evaluate_and_apply(EvalReason::Startup).await.unwrap();
+        assert_eq!(startup_eff.payload.status.active_source_kind, "scheme");
+        assert_eq!(
+            startup_eff.payload.status.active_source_id.as_deref(),
+            Some("builtin-headset")
+        );
+        assert_eq!(startup_eff.payload.status.active_source_name, "沉浸耳机");
+        assert_eq!(startup_eff.payload.config.active_scheme_id, "builtin-headset");
+        assert_eq!(startup_eff.payload.audio.speakers[0].id, "hs-1");
+
+        // Changing settings while on builtin-headset must NOT clobber active_scheme_id back to default_scheme_id!
+        let mut next_settings = startup_eff.payload.config.settings.clone();
+        next_settings.notifications_enabled = false;
+        let after_settings = ctrl.save_settings(next_settings).await.unwrap();
+        assert_eq!(after_settings.payload.status.active_source_kind, "scheme");
+        assert_eq!(
+            after_settings.payload.status.active_source_id.as_deref(),
+            Some("builtin-headset")
+        );
+        assert_eq!(after_settings.payload.config.active_scheme_id, "builtin-headset");
+
+        // Case 2: Reboot when Windows is on Headset while persisted config had builtin-speaker -> must show ManualDevice Headset (never lie "日常音响"!)
+        cfg.active_scheme_id = "builtin-speaker".into();
+        let ctrl_mismatch = AppController::new_in_memory(audio, procs, cfg);
+        let mismatch_eff = ctrl_mismatch
+            .evaluate_and_apply(EvalReason::Startup)
+            .await
+            .unwrap();
+        assert_eq!(mismatch_eff.payload.status.active_source_kind, "manual");
+        assert_eq!(
+            mismatch_eff.payload.status.active_source_name,
+            "G5Plus (2- HECATE G5 Plus)"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_boot_headset_and_keep_current_input_reconcile_cleanly() {
+        let speaker_dev = AudioDevice {
+            id: "spk-1".into(),
+            hardware_key: "USB\\VID_35BB&PID_B001".into(),
+            name: "G1500 (HECATE G1500 BAR)".into(),
+            flow: AudioFlow::Render,
+            is_default: true,
+            is_comm_default: true,
+            is_virtual: false,
+            volume_percent: Some(50),
+            is_muted: false,
+        };
+        let speaker_mic = AudioDevice {
+            id: "mic-1".into(),
+            hardware_key: "USB\\VID_35BB&PID_B001".into(),
+            name: "InG1500 (HECATE G1500 BAR)".into(),
+            flow: AudioFlow::Capture,
+            is_default: true,
+            is_comm_default: true,
+            is_virtual: false,
+            volume_percent: Some(80),
+            is_muted: false,
+        };
+        let headset_dev = AudioDevice {
+            id: "hs-1".into(),
+            hardware_key: "USB\\VID_2D99&PID_0028".into(),
+            name: "G5Plus (2- HECATE G5 Plus)".into(),
+            flow: AudioFlow::Render,
+            is_default: true,
+            is_comm_default: true,
+            is_virtual: false,
+            volume_percent: Some(50),
+            is_muted: false,
+        };
+        let headset_mic = AudioDevice {
+            id: "mic-2".into(),
+            hardware_key: "USB\\VID_2D99&PID_0028".into(),
+            name: "InG5Plus (2- HECATE G5 Plus)".into(),
+            flow: AudioFlow::Capture,
+            is_default: true,
+            is_comm_default: true,
+            is_virtual: false,
+            volume_percent: Some(80),
+            is_muted: false,
+        };
+
+        // At boot T=0, headset hasn't finished enumerating yet so Windows temporarily falls back to Speaker.
+        let audio = Arc::new(MockAudio {
+            snapshot: std::sync::Mutex::new(AudioSnapshot {
+                speakers: vec![speaker_dev.clone()],
+                microphones: vec![speaker_mic.clone()],
+            }),
+        });
+        let procs = Arc::new(MockProcs {
+            snapshot: std::sync::Mutex::new(ProcessSnapshot {
+                running_processes: vec![],
+                effective_foreground_pid: None,
+                effective_foreground_name: None,
+                effective_foreground_title: None,
+            }),
+        });
+        let cfg = PersistedConfig {
+            schemes: vec![
+                Scheme {
+                    id: "builtin-speaker".into(),
+                    name: "日常音响".into(),
+                    is_builtin: true,
+                    output_id: None,
+                    output_key: Some("USB\\VID_35BB&PID_B001".into()),
+                    output_name: None,
+                    input_id: None,
+                    input_key: Some("USB\\VID_35BB&PID_B001".into()),
+                    input_name: None,
+                    sync_comm_role: true,
+                    output_volume: None,
+                    input_volume: None,
+                },
+                Scheme {
+                    id: "builtin-headset".into(),
+                    name: "沉浸耳机".into(),
+                    is_builtin: true,
+                    output_id: None,
+                    output_key: Some("USB\\VID_2D99&PID_0028".into()),
+                    output_name: None,
+                    input_id: None,
+                    input_key: Some("USB\\VID_2D99&PID_0028".into()),
+                    input_name: None,
+                    sync_comm_role: true,
+                    output_volume: None,
+                    input_volume: None,
+                },
+                Scheme {
+                    id: "spk-keep-mic".into(),
+                    name: "仅切音响".into(),
+                    is_builtin: false,
+                    output_id: None,
+                    output_key: Some("USB\\VID_35BB&PID_B001".into()),
+                    output_name: None,
+                    input_id: None,
+                    input_key: None,
+                    input_name: None,
+                    sync_comm_role: true,
+                    output_volume: None,
+                    input_volume: None,
+                },
+            ],
+            scenes: vec![],
+            settings: AppSettings::default(),
+            active_scheme_id: "builtin-headset".into(),
+        };
+
+        let ctrl = AppController::new_in_memory(audio.clone(), procs, cfg);
+        let s0 = ctrl.evaluate_and_apply(EvalReason::Startup).await.unwrap();
+        assert_eq!(s0.payload.status.active_source_id.as_deref(), Some("builtin-speaker"));
+
+        // Headset finishes enumerating 1s later and Windows switches default to it.
+        {
+            let mut spk_off = speaker_dev.clone();
+            spk_off.is_default = false;
+            spk_off.is_comm_default = false;
+            let mut mic_off = speaker_mic.clone();
+            mic_off.is_default = false;
+            mic_off.is_comm_default = false;
+            *audio.snapshot.lock().unwrap() = AudioSnapshot {
+                speakers: vec![headset_dev, spk_off],
+                microphones: vec![headset_mic, mic_off],
+            };
+        }
+        let (delayed_payload, _) = ctrl.on_audio_devices_changed().await.unwrap();
+        let delayed_payload = delayed_payload.unwrap();
+        assert_eq!(delayed_payload.status.active_source_kind, "scheme");
+        assert_eq!(
+            delayed_payload.status.active_source_id.as_deref(),
+            Some("builtin-headset")
+        );
+
+        // Activating a scheme with input=None ("保持当前不变") must NOT be misclassified on volume changes!
+        let _ = ctrl.activate_scheme("spk-keep-mic").await.unwrap();
+        let _ = ctrl.set_device_volume("spk-1", 45).await.unwrap();
+        let state = ctrl.get_state().await.unwrap();
+        assert_eq!(state.status.active_source_kind, "scheme");
+        assert_eq!(state.status.active_source_id.as_deref(), Some("spk-keep-mic"));
     }
 }

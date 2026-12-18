@@ -286,6 +286,106 @@ pub fn resolve_device<'a>(
         .or_else(|| devices.iter().find(|d| d.id == key))
 }
 
+fn has_device_target(id: Option<&str>, key: Option<&str>, name: Option<&str>) -> bool {
+    [id, key, name]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty())
+}
+
+pub fn scheme_output_target_label(scheme: &Scheme) -> Option<&str> {
+    scheme
+        .output_name
+        .as_deref()
+        .or(scheme.output_key.as_deref())
+        .or(scheme.output_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn scheme_input_target_label(scheme: &Scheme) -> Option<&str> {
+    scheme
+        .input_name
+        .as_deref()
+        .or(scheme.input_key.as_deref())
+        .or(scheme.input_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns true when every endpoint target configured on `scheme` currently exists online.
+pub fn scheme_devices_online(scheme: &Scheme, audio: &AudioSnapshot) -> bool {
+    let out_online = !has_device_target(
+        scheme.output_id.as_deref(),
+        scheme.output_key.as_deref(),
+        scheme.output_name.as_deref(),
+    ) || resolve_device(
+        &audio.speakers,
+        scheme.output_id.as_deref(),
+        scheme.output_key.as_deref(),
+        scheme.output_name.as_deref(),
+    )
+    .is_some();
+
+    let in_online = !has_device_target(
+        scheme.input_id.as_deref(),
+        scheme.input_key.as_deref(),
+        scheme.input_name.as_deref(),
+    ) || resolve_device(
+        &audio.microphones,
+        scheme.input_id.as_deref(),
+        scheme.input_key.as_deref(),
+        scheme.input_name.as_deref(),
+    )
+    .is_some();
+
+    out_online && in_online
+}
+
+/// Returns true when the live OS default endpoints match every target configured on `scheme`.
+pub fn scheme_matches_audio(scheme: &Scheme, audio: &AudioSnapshot) -> bool {
+    let cur_out_id = audio.speakers.iter().find(|d| d.is_default).map(|d| d.id.as_str());
+    let cur_in_id = audio
+        .microphones
+        .iter()
+        .find(|d| d.is_default)
+        .map(|d| d.id.as_str());
+
+    let out_ok = if has_device_target(
+        scheme.output_id.as_deref(),
+        scheme.output_key.as_deref(),
+        scheme.output_name.as_deref(),
+    ) {
+        let expected = resolve_device(
+            &audio.speakers,
+            scheme.output_id.as_deref(),
+            scheme.output_key.as_deref(),
+            scheme.output_name.as_deref(),
+        );
+        matches!((expected, cur_out_id), (Some(d), Some(cur)) if d.id == cur)
+    } else {
+        true
+    };
+
+    let in_ok = if has_device_target(
+        scheme.input_id.as_deref(),
+        scheme.input_key.as_deref(),
+        scheme.input_name.as_deref(),
+    ) {
+        let expected = resolve_device(
+            &audio.microphones,
+            scheme.input_id.as_deref(),
+            scheme.input_key.as_deref(),
+            scheme.input_name.as_deref(),
+        );
+        matches!((expected, cur_in_id), (Some(d), Some(cur)) if d.id == cur)
+    } else {
+        true
+    };
+
+    out_ok && in_ok
+}
+
 fn find_scheme<'a>(config: &'a PersistedConfig, id: &str) -> Option<&'a Scheme> {
     config.schemes.iter().find(|s| s.id == id)
 }
@@ -326,7 +426,7 @@ pub fn evaluate_arbiter(
         );
         return ArbitrationOutcome {
             runtime_mode: runtime_mode.clone(),
-            active_scheme_id: config.active_scheme_id.clone(),
+            active_scheme_id: base_scheme.id.clone(),
             source: ActiveSource::Scheme(base_scheme.id.clone()),
             source_name: base_scheme.name.clone(),
             matched_scene_ids: Vec::new(),
@@ -833,5 +933,33 @@ mod tests {
             true,
         );
         assert_eq!(o3.source, ActiveSource::Scheme("builtin-speaker".into()));
+    }
+
+    #[test]
+    fn scheme_matches_audio_respects_keep_current_targets() {
+        let audio = make_audio();
+        let mut cfg = make_config();
+        let speaker_only = Scheme {
+            id: "spk-only".into(),
+            name: "仅切扬声器".into(),
+            is_builtin: false,
+            output_id: Some("spk-1".into()),
+            output_key: None,
+            output_name: None,
+            input_id: None,
+            input_key: None,
+            input_name: None,
+            sync_comm_role: false,
+            output_volume: None,
+            input_volume: None,
+        };
+        assert!(scheme_matches_audio(&speaker_only, &audio));
+        assert!(scheme_matches_audio(&cfg.schemes[0], &audio));
+        assert!(!scheme_matches_audio(&cfg.schemes[1], &audio));
+
+        cfg.schemes[1].output_id = Some("offline-dev".into());
+        cfg.schemes[1].output_key = Some("OFFLINE_KEY".into());
+        cfg.schemes[1].output_name = Some("Offline".into());
+        assert!(!scheme_devices_online(&cfg.schemes[1], &audio));
     }
 }

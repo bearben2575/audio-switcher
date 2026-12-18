@@ -206,7 +206,9 @@ export function App() {
                 ? `方案接管 · ${state.status.activeSourceName}`
                 : isManual
                 ? `手动设备 · ${state.status.activeSourceName}`
-                : `默认方案 · ${state.status.activeSourceName}`}
+                : state.status.activeSourceId === state.config.settings.defaultSchemeId
+                ? `默认方案 · ${state.status.activeSourceName}`
+                : `当前方案 · ${state.status.activeSourceName}`}
             </span>
           </div>
 
@@ -285,7 +287,7 @@ export function App() {
           <SchemesView
             schemes={state.config.schemes}
             audio={state.audio}
-            activeSchemeId={state.config.activeSchemeId}
+            activeSchemeId={state.status.activeSourceId ?? state.config.activeSchemeId}
             activeSourceKind={state.status.activeSourceKind}
             defaultSchemeId={state.config.settings.defaultSchemeId}
             onActivate={handleActivateScheme}

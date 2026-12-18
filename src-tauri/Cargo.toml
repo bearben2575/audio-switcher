@@ -1,6 +1,6 @@
 [package]
 name = "audio-switcher"
-version = "0.2.0"
+version = "0.2.1"
 description = "Lightweight Apple-styled Windows audio device switcher with foreground scene automation and tray daemon"
 authors = ["Audio Switcher Contributors"]
 repository = "https://github.com/bearben2575/audio-switcher"

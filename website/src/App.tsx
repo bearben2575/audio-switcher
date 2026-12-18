@@ -65,7 +65,7 @@ export function App() {
   const [pulseCount, setPulseCount] = useState(0);
 
   const [release, setRelease] = useState<ReleaseInfo>({
-    tag: "v0.2.0",
+    tag: "v0.2.1",
     htmlUrl: RELEASES_URL,
     setupUrl: RELEASES_URL,
     portableZipUrl: RELEASES_URL,
