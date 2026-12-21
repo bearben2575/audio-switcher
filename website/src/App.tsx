@@ -5,11 +5,14 @@ import {
   Cpu,
   Download,
   Github,
+  GripVertical,
   Headphones,
   Keyboard,
   Layers,
   Mic,
   Moon,
+  Power,
+  RefreshCw,
   RotateCcw,
   Shield,
   Sliders,
@@ -49,6 +52,54 @@ const INITIAL_SPEAKERS: DemoDevice[] = [
   { id: "rtk", name: "Realtek Digital Output", hwKey: "HDAUDIO\\VEN_10EC&DEV_0897", vol: 100 },
 ];
 
+interface ReleaseNoteItem {
+  version: string;
+  date: string;
+  latest?: boolean;
+  summary: string;
+  points: string[];
+}
+
+const RELEASE_HIGHLIGHTS: ReleaseNoteItem[] = [
+  {
+    version: "v0.4.0",
+    date: "2026-12-21",
+    latest: true,
+    summary: "交互个性化与开机策略升级",
+    points: [
+      "右上角「设备 / 方案 / 场景 / 设置」支持 Pointer Events 丝滑拖拽或左右箭头排序并记忆，下次打开默认进入第 1 项。",
+      "新增「重启 / 启动后自动还原到默认方案」可选开关，兼容远程保护与设备离线安全回退。",
+    ],
+  },
+  {
+    version: "v0.3.0",
+    date: "2026-12-21",
+    summary: "原生自动检查与一键更新",
+    points: [
+      "接入 GitHub Releases API 与 SHA256SUMS.txt 强制校验，按需请求用完释放，待机零额外占用。",
+      "自动识别安装版（NSIS 向导）与便携版（隐藏脚本覆盖重启），提供更新日志预览与实时进度条。",
+    ],
+  },
+  {
+    version: "v0.2.1",
+    date: "2026-12-18",
+    summary: "重启状态同步与稳定性修复",
+    points: [
+      "启动与空闲评估优先校验真实默认设备与已保存方案，避免重启或修改设置后误显默认兜底方案。",
+      "补齐无线/USB 外设开机慢枚举同步与「保持当前不变」半指定方案匹配修复。",
+    ],
+  },
+  {
+    version: "v0.2.0",
+    date: "2026-12-17",
+    summary: "高阶自动化与安全护栏",
+    points: [
+      "新增全局快捷键、分场景音量记忆、窗口标题过滤、离开前台延迟还原与远程会话防抢占保护。",
+      "支持同硬件 ID 多端点精准消歧与反作弊保护进程 Toolhelp 兜底识别。",
+    ],
+  },
+];
+
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(() =>
     window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark"
@@ -65,7 +116,7 @@ export function App() {
   const [pulseCount, setPulseCount] = useState(0);
 
   const [release, setRelease] = useState<ReleaseInfo>({
-    tag: "v0.2.1",
+    tag: "v0.4.0",
     htmlUrl: RELEASES_URL,
     setupUrl: RELEASES_URL,
     portableZipUrl: RELEASES_URL,
@@ -262,6 +313,9 @@ export function App() {
               </a>
               <a href="#performance" className="nav-link">
                 极低占用
+              </a>
+              <a href="#changelog" className="nav-link">
+                更新动态
               </a>
             </div>
 
@@ -608,6 +662,36 @@ export function App() {
 
             <div className="bento-card reveal">
               <div className="bento-icon">
+                <RefreshCw size={18} />
+              </div>
+              <h3 className="bento-title">应用内一键更新</h3>
+              <p className="bento-text">
+                启动静默检查 GitHub Releases 并强制校验 SHA-256，自动识别安装版与便携版原地覆盖重启。
+              </p>
+            </div>
+
+            <div className="bento-card reveal">
+              <div className="bento-icon">
+                <GripVertical size={18} />
+              </div>
+              <h3 className="bento-title">自定义导航栏排列</h3>
+              <p className="bento-text">
+                支持指针拖拽或箭头自由调整右上角「设备 / 方案 / 场景 / 设置」顺序并持久化记忆，打开即达首项。
+              </p>
+            </div>
+
+            <div className="bento-card reveal">
+              <div className="bento-icon">
+                <Power size={18} />
+              </div>
+              <h3 className="bento-title">重启自动还原默认</h3>
+              <p className="bento-text">
+                可选开机/重启自启时自动切回默认兜底方案；默认关闭以保留上次耳机/音响状态，离线与远程自动跳过。
+              </p>
+            </div>
+
+            <div className="bento-card reveal">
+              <div className="bento-icon">
                 <Zap size={18} />
               </div>
               <h3 className="bento-title">跨平台架构就绪</h3>
@@ -673,7 +757,39 @@ export function App() {
           </div>
         </section>
 
-        {/* CHAPTER 5: Download CTA */}
+        {/* CHAPTER 5: Changelog / Release Highlights */}
+        <section id="changelog" className="chapter">
+          <div className="reveal" style={{ textAlign: "center", maxWidth: 680, margin: "0 auto" }}>
+            <div className="eyebrow">Release Highlights</div>
+            <h2 className="section-heading">持续演进的版本更新</h2>
+            <p className="section-desc">
+              每次迭代聚焦真实桌面外设痛点，已安装用户可在应用内「设置 → 软件更新」一键升级。
+            </p>
+          </div>
+
+          <div className="changelog-list">
+            {RELEASE_HIGHLIGHTS.map((item) => (
+              <article key={item.version} className="changelog-item reveal">
+                <div className="changelog-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span className={`changelog-ver ${item.latest ? "latest" : ""}`}>
+                      {item.version}
+                    </span>
+                    <span className="changelog-summary">{item.summary}</span>
+                  </div>
+                  <span className="changelog-date">{item.date}</span>
+                </div>
+                <ul className="changelog-points">
+                  {item.points.map((pt) => (
+                    <li key={pt}>{pt}</li>
+                  ))}
+                </ul>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        {/* CHAPTER 6: Download CTA */}
         <section id="download" className="chapter">
           <div className="cta-box reveal">
             <div className="eyebrow">Open Source · MIT License</div>
@@ -681,7 +797,7 @@ export function App() {
               立即下载 Audio Switcher {release.tag}
             </h2>
             <p className="section-desc" style={{ maxWidth: 560, margin: "0 auto 28px" }}>
-              由 GitHub Actions 自动构建并附上 SHA256 校验，提供安装版与单文件绿色便携版。
+              由 GitHub Actions 自动构建并附上 SHA-256 校验，提供安装版与单文件绿色便携版，后续支持应用内一键更新。
             </p>
             <div className="hero-cta" style={{ justifyContent: "center" }}>
               <a href={release.setupUrl} className="pill-btn primary large">
