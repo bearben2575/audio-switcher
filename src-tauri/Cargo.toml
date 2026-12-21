@@ -1,6 +1,6 @@
 [package]
 name = "audio-switcher"
-version = "0.2.1"
+version = "0.3.0"
 description = "Lightweight Apple-styled Windows audio device switcher with foreground scene automation and tray daemon"
 authors = ["Audio Switcher Contributors"]
 repository = "https://github.com/bearben2575/audio-switcher"
@@ -26,6 +26,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "time", "rt-multi-thread", "macros"] }
 dirs = "5"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "system-proxy"] }
+semver = "1"
+sha2 = "0.11"
+hex = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"

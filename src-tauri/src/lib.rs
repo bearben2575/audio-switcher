@@ -3,6 +3,7 @@ pub mod platform;
 pub mod tray;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,15 +11,32 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::core::arbiter::SwitchToSceneResult;
 use crate::core::controller::{AppController, EvalEffect, EvalReason};
 use crate::core::model::{AppSettings, AppStatePayload, AudioFlow, ProcessInfo, SceneRule, Scheme};
 use crate::core::store::config_dir_path;
+use crate::core::updater::{self, UpdateInfo};
 use crate::platform::BackendEvent;
 
 struct ManagedController(Arc<AppController>);
+
+struct UpdateManager {
+    cached: Mutex<Option<UpdateInfo>>,
+    installing: AtomicBool,
+}
+
+impl UpdateManager {
+    fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+            installing: AtomicBool::new(false),
+        }
+    }
+}
+
+struct ManagedUpdater(Arc<UpdateManager>);
 
 fn publish_effect(app: &AppHandle<Wry>, effect: EvalEffect, force_ui: bool) -> AppStatePayload {
     if effect.state_changed || force_ui {
@@ -264,6 +282,119 @@ async fn import_config_file(
     Ok(publish_effect(&app, effect, true))
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    updater::CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+async fn get_cached_update(
+    updater_state: State<'_, ManagedUpdater>,
+) -> Result<Option<UpdateInfo>, String> {
+    Ok(updater_state.0.cached.lock().await.clone())
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    updater_state: State<'_, ManagedUpdater>,
+) -> Result<UpdateInfo, String> {
+    let info = updater::check_for_updates().await?;
+    *updater_state.0.cached.lock().await = Some(info.clone());
+    if info.has_update && app.get_webview_window("main").is_some() {
+        let _ = app.emit("update-available", &info);
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    updater_state: State<'_, ManagedUpdater>,
+    prefer_installer: Option<bool>,
+) -> Result<(), String> {
+    if updater_state
+        .0
+        .installing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("正在下载或安装更新，请勿重复操作".to_string());
+    }
+
+    let cached_info = updater_state.0.cached.lock().await.clone();
+    let info = match cached_info {
+        Some(i) if i.has_update => i,
+        _ => match updater::check_for_updates().await {
+            Ok(fresh) => {
+                *updater_state.0.cached.lock().await = Some(fresh.clone());
+                fresh
+            }
+            Err(err) => {
+                updater_state.0.installing.store(false, Ordering::SeqCst);
+                return Err(err);
+            }
+        },
+    };
+
+    let progress_app = app.clone();
+    let res = updater::download_and_install_update(&info, prefer_installer, move |progress| {
+        if progress_app.get_webview_window("main").is_some() {
+            let _ = progress_app.emit("update-progress", &progress);
+        }
+    })
+    .await;
+
+    if let Err(err) = res {
+        updater_state.0.installing.store(false, Ordering::SeqCst);
+        return Err(err);
+    }
+
+    let exit_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        exit_handle.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn open_release_page(url: Option<String>) -> Result<(), String> {
+    updater::open_release_url(url.as_deref().unwrap_or(updater::RELEASES_PAGE_URL))
+}
+
+fn spawn_startup_update_check(
+    app: AppHandle<Wry>,
+    controller: Arc<AppController>,
+    updater_mgr: Arc<UpdateManager>,
+) {
+    tauri::async_runtime::spawn(async move {
+        // Delay once so startup & audio device readiness stay instantaneous, then exit cleanly (0 idle overhead).
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        if !controller.should_auto_check_updates().await {
+            return;
+        }
+        let Ok(info) = updater::check_for_updates().await else {
+            return;
+        };
+        if !info.has_update {
+            return;
+        }
+        *updater_mgr.cached.lock().await = Some(info.clone());
+        if app.get_webview_window("main").is_some() {
+            let _ = app.emit("update-available", &info);
+        }
+        if controller.notifications_enabled().await {
+            let _ = app
+                .notification()
+                .builder()
+                .title(format!("发现新版本 v{}", info.latest_version))
+                .body("打开「设置 → 软件更新」即可一键下载更新")
+                .show();
+        }
+    });
+}
+
 fn spawn_event_loop(
     app: AppHandle<Wry>,
     controller: Arc<AppController>,
@@ -455,7 +586,9 @@ pub fn run() {
             };
 
             let controller = Arc::new(AppController::new(audio_backend, proc_observer));
+            let updater_mgr = Arc::new(UpdateManager::new());
             app.manage(ManagedController(Arc::clone(&controller)));
+            app.manage(ManagedUpdater(Arc::clone(&updater_mgr)));
 
             tray::setup_tray(app)?;
             if !start_minimized {
@@ -471,7 +604,8 @@ pub fn run() {
                 }
             }
 
-            spawn_event_loop(app.handle().clone(), controller, rx);
+            spawn_event_loop(app.handle().clone(), Arc::clone(&controller), rx);
+            spawn_startup_update_check(app.handle().clone(), controller, updater_mgr);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -488,6 +622,11 @@ pub fn run() {
             open_config_dir,
             export_config_file,
             import_config_file,
+            get_app_version,
+            get_cached_update,
+            check_for_updates,
+            install_update,
+            open_release_page,
         ])
         .build(tauri::generate_context!())
         .expect("error while building audio-switcher");

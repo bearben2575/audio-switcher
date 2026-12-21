@@ -271,6 +271,14 @@ impl AppController {
         self.minimize_on_close.load(Ordering::Relaxed)
     }
 
+    pub async fn should_auto_check_updates(&self) -> bool {
+        self.inner.lock().await.config.settings.auto_check_updates
+    }
+
+    pub async fn notifications_enabled(&self) -> bool {
+        self.inner.lock().await.config.settings.notifications_enabled
+    }
+
     pub async fn next_poll_interval(&self) -> Option<Duration> {
         let guard = self.inner.lock().await;
         if guard.config.settings.scenes_paused {

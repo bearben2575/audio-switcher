@@ -11,6 +11,8 @@ import {
   SceneRule,
   Scheme,
   SwitchToSceneResult,
+  UpdateInfo,
+  UpdateProgress,
 } from "./types";
 import { DevicesView } from "./components/DevicesView";
 import { SchemesView } from "./components/SchemesView";
@@ -25,6 +27,12 @@ export function App() {
   const [banner, setBanner] = useState<{ kind: "info" | "warn" | "error"; text: string } | null>(
     null
   );
+  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   const showBanner = (kind: "info" | "warn" | "error", text: string) => {
     setBanner({ kind, text });
@@ -38,8 +46,32 @@ export function App() {
       .then(setState)
       .catch((err) => showBanner("error", `读取设备状态失败: ${String(err)}`));
 
+    invoke<string>("get_app_version")
+      .then((v) => {
+        if (v) setAppVersion(v);
+      })
+      .catch(() => {});
+
+    invoke<UpdateInfo | null>("get_cached_update")
+      .then((info) => {
+        if (info) setUpdateInfo(info);
+      })
+      .catch(() => {});
+
     const unlistenState = listen<AppStatePayload>("state-updated", (event) => {
       setState(event.payload);
+    });
+
+    const unlistenUpdateAvailable = listen<UpdateInfo>("update-available", (event) => {
+      setUpdateInfo(event.payload);
+      setUpdateBannerDismissed(false);
+    });
+
+    const unlistenUpdateProgress = listen<UpdateProgress>("update-progress", (event) => {
+      setUpdateProgress(event.payload);
+      if (event.payload.phase === "error") {
+        setUpdateError(event.payload.message);
+      }
     });
 
     const appWin = getCurrentWindow();
@@ -55,6 +87,8 @@ export function App() {
 
     return () => {
       unlistenState.then((u) => u());
+      unlistenUpdateAvailable.then((u) => u());
+      unlistenUpdateProgress.then((u) => u());
       unlistenTheme.then((u) => u());
     };
   }, []);
@@ -175,6 +209,58 @@ export function App() {
     }
   };
 
+  const handleCheckUpdate = async () => {
+    setUpdateChecking(true);
+    setUpdateError(null);
+    setUpdateProgress(null);
+    try {
+      const info = await invoke<UpdateInfo>("check_for_updates");
+      setUpdateInfo(info);
+      if (info.hasUpdate) {
+        setUpdateBannerDismissed(false);
+        showBanner("info", `发现新版本 v${info.latestVersion}`);
+      } else {
+        showBanner("info", `当前已是最新版本（v${info.currentVersion}）`);
+      }
+    } catch (err) {
+      const msg = String(err);
+      setUpdateError(msg);
+      showBanner("error", msg);
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const handleInstallUpdate = async (preferInstaller?: boolean) => {
+    setUpdateError(null);
+    setUpdateProgress({
+      phase: "downloading",
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      message: "正在准备下载更新...",
+    });
+    try {
+      await invoke("install_update", {
+        preferInstaller: preferInstaller ?? null,
+      });
+      showBanner("info", "校验通过，正在启动更新程序...");
+    } catch (err) {
+      const msg = String(err);
+      setUpdateError(msg);
+      setUpdateProgress(null);
+      showBanner("error", msg);
+    }
+  };
+
+  const handleOpenReleasePage = async (url?: string) => {
+    try {
+      await invoke("open_release_page", { url: url ?? null });
+    } catch (err) {
+      showBanner("error", String(err));
+    }
+  };
+
   const isScene = state?.status.activeSourceKind === "scene";
   const isManual = state?.status.activeSourceKind === "manual";
   const isOverride = state?.status.mode.kind === "manualOverride";
@@ -257,6 +343,7 @@ export function App() {
           >
             <SettingsIcon size={13} />
             设置
+            {updateInfo?.hasUpdate && <span className="tab-dot" title="发现新版本" />}
           </button>
         </nav>
       </header>
@@ -267,6 +354,30 @@ export function App() {
           <button type="button" className="btn compact" onClick={() => setBanner(null)}>
             知道了
           </button>
+        </div>
+      )}
+
+      {!banner && updateInfo?.hasUpdate && !updateBannerDismissed && tab !== "settings" && (
+        <div className="banner info">
+          <span>
+            发现新版本 <strong>v{updateInfo.latestVersion}</strong>（当前 v{appVersion}）
+          </span>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="btn primary compact"
+              onClick={() => setTab("settings")}
+            >
+              前往更新
+            </button>
+            <button
+              type="button"
+              className="btn compact"
+              onClick={() => setUpdateBannerDismissed(true)}
+            >
+              稍后
+            </button>
+          </div>
         </div>
       )}
 
@@ -312,6 +423,14 @@ export function App() {
             onOpenConfigDir={handleOpenConfigDir}
             onExportConfig={handleExportConfig}
             onImportConfig={handleImportConfig}
+            appVersion={appVersion}
+            updateInfo={updateInfo}
+            updateChecking={updateChecking}
+            updateProgress={updateProgress}
+            updateError={updateError}
+            onCheckUpdate={handleCheckUpdate}
+            onInstallUpdate={handleInstallUpdate}
+            onOpenReleasePage={handleOpenReleasePage}
           />
         )}
       </main>

@@ -74,6 +74,7 @@ export interface AppSettings {
   minimizeToTrayOnClose: boolean;
   scenesPaused: boolean;
   remoteGuardEnabled: boolean;
+  autoCheckUpdates: boolean;
   hotkeyCycleSchemes: string | null;
   hotkeySwitchToScene: string | null;
   hotkeyToggleMicMute: string | null;
@@ -112,5 +113,36 @@ export interface AppStatePayload {
 export interface SwitchToSceneResult {
   switched: boolean;
   sceneName: string | null;
+  message: string;
+}
+
+export type InstallKind = "installer" | "portable";
+
+export interface UpdateAsset {
+  name: string;
+  url: string;
+  size: number;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  htmlUrl: string;
+  installKind: InstallKind;
+  preferredAsset: UpdateAsset | null;
+  setupAsset: UpdateAsset | null;
+  portableAsset: UpdateAsset | null;
+  sha256sumsUrl: string | null;
+}
+
+export interface UpdateProgress {
+  phase: "downloading" | "verifying" | "installing" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
   message: string;
 }

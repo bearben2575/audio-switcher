@@ -1,6 +1,12 @@
 import { useState } from "react";
-import { Download, FolderOpen, Upload } from "lucide-react";
-import { AppSettings, SceneConflictPolicy, Scheme } from "../types";
+import { Download, ExternalLink, FolderOpen, RefreshCw, Upload } from "lucide-react";
+import {
+  AppSettings,
+  SceneConflictPolicy,
+  Scheme,
+  UpdateInfo,
+  UpdateProgress,
+} from "../types";
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -9,6 +15,20 @@ interface SettingsViewProps {
   onOpenConfigDir: () => void;
   onExportConfig: () => void;
   onImportConfig: () => void;
+  appVersion: string;
+  updateInfo: UpdateInfo | null;
+  updateChecking: boolean;
+  updateProgress: UpdateProgress | null;
+  updateError: string | null;
+  onCheckUpdate: () => void;
+  onInstallUpdate: (preferInstaller?: boolean) => void;
+  onOpenReleasePage: (url?: string) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "";
+  const mb = bytes / (1024 * 1024);
+  return `${mb.toFixed(mb >= 10 ? 1 : 2)} MB`;
 }
 
 function formatKeyEvent(e: React.KeyboardEvent<HTMLInputElement>): string | null {
@@ -92,10 +112,24 @@ export function SettingsView({
   onOpenConfigDir,
   onExportConfig,
   onImportConfig,
+  appVersion,
+  updateInfo,
+  updateChecking,
+  updateProgress,
+  updateError,
+  onCheckUpdate,
+  onInstallUpdate,
+  onOpenReleasePage,
 }: SettingsViewProps) {
   const update = <K extends keyof AppSettings>(key: K, val: AppSettings[K]) => {
     onSaveSettings({ ...settings, [key]: val });
   };
+  const isUpdating =
+    updateProgress !== null && updateProgress.phase !== "error";
+  const targetAsset = updateInfo?.preferredAsset ?? null;
+  const publishedDate = updateInfo?.publishedAt
+    ? updateInfo.publishedAt.slice(0, 10)
+    : "";
 
   return (
     <div>
@@ -275,6 +309,120 @@ export function SettingsView({
                 导入
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="section-block">
+        <div className="section-header">
+          <span className="section-title">软件更新</span>
+        </div>
+        <div className="settings-group">
+          <div className="setting-row">
+            <div>
+              <div style={{ fontWeight: 500 }}>启动时自动检查更新</div>
+              <div className="setting-desc">
+                启动后静默检查一次 GitHub Releases，离线或受限时不会弹窗打扰
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`switch ${settings.autoCheckUpdates ? "on" : ""}`}
+              onClick={() => update("autoCheckUpdates", !settings.autoCheckUpdates)}
+            >
+              <span className="switch-knob" />
+            </button>
+          </div>
+
+          <div className="setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 500 }}>
+                  <span>当前版本：v{appVersion}</span>
+                  {updateInfo && (
+                    <span className="badge muted">
+                      {updateInfo.installKind === "installer" ? "安装版" : "便携版"}
+                    </span>
+                  )}
+                  {updateInfo?.hasUpdate && (
+                    <span className="badge primary">新版本 v{updateInfo.latestVersion}</span>
+                  )}
+                  {updateInfo && !updateInfo.hasUpdate && (
+                    <span className="badge green">已是最新</span>
+                  )}
+                </div>
+                <div className="setting-desc">
+                  {!updateInfo
+                    ? "点击右侧按钮检查 GitHub Releases 最新版本（下载后自动校验 SHA-256）"
+                    : updateInfo.hasUpdate
+                    ? `发现 ${updateInfo.releaseName}${publishedDate ? ` · 发布于 ${publishedDate}` : ""}${
+                        targetAsset?.size ? ` · ${formatBytes(targetAsset.size)}` : ""
+                      }`
+                    : `已与 GitHub 最新正式版 v${updateInfo.latestVersion} 保持一致`}
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn compact"
+                  disabled={updateChecking || isUpdating}
+                  onClick={onCheckUpdate}
+                >
+                  <RefreshCw size={12} className={updateChecking ? "spin" : ""} />
+                  {updateChecking ? "检查中..." : "检查更新"}
+                </button>
+                {updateInfo?.hasUpdate && targetAsset && (
+                  <button
+                    type="button"
+                    className="btn primary compact"
+                    disabled={isUpdating}
+                    onClick={() => onInstallUpdate()}
+                  >
+                    <Download size={12} />
+                    {isUpdating
+                      ? "更新中..."
+                      : updateInfo.installKind === "installer"
+                      ? "下载并安装"
+                      : "一键更新"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn compact"
+                  onClick={() => onOpenReleasePage(updateInfo?.htmlUrl)}
+                  title="在浏览器中打开发布页"
+                >
+                  <ExternalLink size={12} />
+                  发布页
+                </button>
+              </div>
+            </div>
+
+            {updateInfo?.hasUpdate && updateInfo.releaseNotes.trim() && (
+              <div className="update-notes">{updateInfo.releaseNotes.trim()}</div>
+            )}
+
+            {updateProgress && (
+              <div className="update-progress-wrap">
+                <div className="update-progress-meta">
+                  <span>{updateProgress.message}</span>
+                  <span>
+                    {updateProgress.totalBytes > 0
+                      ? `${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)}`
+                      : `${updateProgress.percent}%`}
+                  </span>
+                </div>
+                <div className="update-progress-track">
+                  <div
+                    className="update-progress-fill"
+                    style={{ width: `${Math.min(100, Math.max(0, updateProgress.percent))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {updateError && <div className="update-error">{updateError}</div>}
           </div>
         </div>
       </div>

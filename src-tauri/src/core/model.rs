@@ -123,6 +123,8 @@ pub struct AppSettings {
     pub scenes_paused: bool,
     #[serde(default = "default_true")]
     pub remote_guard_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub hotkey_cycle_schemes: Option<String>,
     #[serde(default)]
@@ -141,6 +143,7 @@ impl Default for AppSettings {
             minimize_to_tray_on_close: true,
             scenes_paused: false,
             remote_guard_enabled: true,
+            auto_check_updates: true,
             hotkey_cycle_schemes: None,
             hotkey_switch_to_scene: None,
             hotkey_toggle_mic_mute: None,
