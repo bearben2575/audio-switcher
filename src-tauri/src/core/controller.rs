@@ -11,8 +11,9 @@ use crate::core::arbiter::{
     scheme_matches_audio, scheme_output_target_label, ActiveSource, SwitchToSceneResult,
 };
 use crate::core::model::{
-    AppSettings, AppStatePayload, AudioFlow, AudioSnapshot, EffectiveStatus, PersistedConfig,
-    ProcessInfo, RuntimeMode, SceneRule, SceneTriggerMode, Scheme,
+    normalize_nav_tab_order, AppSettings, AppStatePayload, AudioFlow, AudioSnapshot,
+    EffectiveStatus, PersistedConfig, ProcessInfo, RuntimeMode, SceneRule, SceneTriggerMode,
+    Scheme,
 };
 use crate::core::store::{
     import_config_from_path, load_or_init_config, save_config, save_config_to_path,
@@ -451,11 +452,14 @@ impl AppController {
         );
 
         let is_scene_now = matches!(outcome.source, ActiveSource::Scene(_));
+        let remote_blocked = g.config.settings.remote_guard_enabled && remote_active;
+        let startup_restore_default =
+            reason == EvalReason::Startup && g.config.settings.restore_default_on_startup;
         let should_apply_endpoints = match reason {
             EvalReason::ExplicitSchemeClick | EvalReason::ManualSceneSwitchBack => true,
-            EvalReason::Startup | EvalReason::ConfigChanged | EvalReason::BackgroundEvent => {
-                !(g.config.settings.remote_guard_enabled && remote_active)
-                    && (is_scene_now || g.was_in_scene)
+            EvalReason::Startup => !remote_blocked && (is_scene_now || g.was_in_scene || startup_restore_default),
+            EvalReason::ConfigChanged | EvalReason::BackgroundEvent => {
+                !remote_blocked && (is_scene_now || g.was_in_scene)
             }
         };
 
@@ -506,18 +510,40 @@ impl AppController {
         };
         g.last_matched_scenes = outcome.matched_scene_ids.clone();
         g.last_audio = audio;
+        let mut restored_default_ok = false;
         if should_apply_endpoints || is_scene_now {
-            if is_scene_now {
+            if is_scene_now || startup_restore_default {
                 g.pending_boot_scheme_id = None;
             }
-            g.config.active_scheme_id = outcome.active_scheme_id.clone();
-            g.last_source = outcome.source.clone();
-            g.last_source_name = outcome.source_name.clone();
-            if self.persist_to_disk
-                && !is_scene_now
-                && g.config.active_scheme_id != prev_active_scheme_id
-            {
-                let _ = save_config(&g.config);
+            if startup_restore_default && !is_scene_now {
+                let default_matches = g
+                    .config
+                    .schemes
+                    .iter()
+                    .find(|s| s.id == outcome.active_scheme_id)
+                    .map(|s| scheme_matches_audio(s, &g.last_audio))
+                    .unwrap_or(false);
+                if default_matches {
+                    restored_default_ok = true;
+                    g.config.active_scheme_id = outcome.active_scheme_id.clone();
+                    g.last_source = outcome.source.clone();
+                    g.last_source_name = outcome.source_name.clone();
+                    if self.persist_to_disk && g.config.active_scheme_id != prev_active_scheme_id {
+                        let _ = save_config(&g.config);
+                    }
+                } else {
+                    Self::reconcile_startup_source(g);
+                }
+            } else {
+                g.config.active_scheme_id = outcome.active_scheme_id.clone();
+                g.last_source = outcome.source.clone();
+                g.last_source_name = outcome.source_name.clone();
+                if self.persist_to_disk
+                    && !is_scene_now
+                    && g.config.active_scheme_id != prev_active_scheme_id
+                {
+                    let _ = save_config(&g.config);
+                }
             }
         } else if reason == EvalReason::Startup {
             Self::reconcile_startup_source(g);
@@ -527,14 +553,19 @@ impl AppController {
 
         let state_changed = Self::mark_signature(g);
 
+        let allow_startup_notif = startup_restore_default && restored_default_ok && changed_audio;
         let notification = if g.config.settings.notifications_enabled
             && (changed_audio || (source_changed && is_scene_now))
-            && reason != EvalReason::Startup
+            && (reason != EvalReason::Startup || allow_startup_notif)
         {
-            let title = match &outcome.source {
-                ActiveSource::Scene(_) => format!("已切换至场景：{}", outcome.source_name),
-                ActiveSource::Scheme(_) => format!("已切换至方案：{}", outcome.source_name),
-                ActiveSource::ManualDevice => format!("已切换设备：{}", outcome.source_name),
+            let title = if allow_startup_notif && !is_scene_now {
+                format!("启动已还原默认方案：{}", outcome.source_name)
+            } else {
+                match &outcome.source {
+                    ActiveSource::Scene(_) => format!("已切换至场景：{}", outcome.source_name),
+                    ActiveSource::Scheme(_) => format!("已切换至方案：{}", outcome.source_name),
+                    ActiveSource::ManualDevice => format!("已切换设备：{}", outcome.source_name),
+                }
             };
             let body = format!(
                 "输出：{} | 麦克风：{}",
@@ -959,7 +990,8 @@ impl AppController {
         self.evaluate_and_apply(EvalReason::ConfigChanged).await
     }
 
-    pub async fn save_settings(&self, settings: AppSettings) -> Result<EvalEffect, String> {
+    pub async fn save_settings(&self, mut settings: AppSettings) -> Result<EvalEffect, String> {
+        settings.nav_tab_order = normalize_nav_tab_order(&settings.nav_tab_order);
         self.minimize_on_close
             .store(settings.minimize_to_tray_on_close, Ordering::Relaxed);
         {
@@ -1572,5 +1604,104 @@ mod tests {
         let state = ctrl.get_state().await.unwrap();
         assert_eq!(state.status.active_source_kind, "scheme");
         assert_eq!(state.status.active_source_id.as_deref(), Some("spk-keep-mic"));
+    }
+
+    #[tokio::test]
+    async fn restore_default_on_startup_applies_default_or_stays_truthful_if_offline() {
+        let headset_spk = AudioDevice {
+            id: "hs-1".into(),
+            hardware_key: "USB\\VID_2D99&PID_0028".into(),
+            name: "G5Plus Headset".into(),
+            flow: AudioFlow::Render,
+            is_default: true,
+            is_comm_default: true,
+            is_virtual: false,
+            volume_percent: Some(50),
+            is_muted: false,
+        };
+        let headset_mic = AudioDevice {
+            id: "mic-2".into(),
+            hardware_key: "USB\\VID_2D99&PID_0028".into(),
+            name: "InG5Plus".into(),
+            flow: AudioFlow::Capture,
+            is_default: true,
+            is_comm_default: true,
+            is_virtual: false,
+            volume_percent: Some(80),
+            is_muted: false,
+        };
+        let speaker_dev = AudioDevice {
+            id: "spk-1".into(),
+            hardware_key: "USB\\VID_35BB&PID_B001".into(),
+            name: "G1500 Speaker".into(),
+            flow: AudioFlow::Render,
+            is_default: false,
+            is_comm_default: false,
+            is_virtual: false,
+            volume_percent: Some(50),
+            is_muted: false,
+        };
+        let speaker_mic = AudioDevice {
+            id: "mic-1".into(),
+            hardware_key: "USB\\VID_35BB&PID_B001".into(),
+            name: "InG1500".into(),
+            flow: AudioFlow::Capture,
+            is_default: false,
+            is_comm_default: false,
+            is_virtual: false,
+            volume_percent: Some(80),
+            is_muted: false,
+        };
+
+        let audio = Arc::new(MockAudio {
+            snapshot: std::sync::Mutex::new(AudioSnapshot {
+                speakers: vec![headset_spk.clone(), speaker_dev],
+                microphones: vec![headset_mic.clone(), speaker_mic],
+            }),
+        });
+        let procs = Arc::new(MockProcs {
+            snapshot: std::sync::Mutex::new(ProcessSnapshot {
+                running_processes: vec![],
+                effective_foreground_pid: None,
+                effective_foreground_name: None,
+                effective_foreground_title: None,
+            }),
+        });
+
+        let mut cfg = crate::core::store::default_config(&audio.list_devices().unwrap());
+        cfg.active_scheme_id = "builtin-headset".into();
+        cfg.settings.default_scheme_id = "builtin-speaker".into();
+        cfg.settings.restore_default_on_startup = true;
+
+        // Online default speaker -> restores default scheme on startup and notifies
+        let ctrl = AppController::new_in_memory(audio, procs.clone(), cfg.clone());
+        let eff = ctrl.evaluate_and_apply(EvalReason::Startup).await.unwrap();
+        assert_eq!(eff.payload.audio.speakers[0].id, "spk-1");
+        assert_eq!(eff.payload.audio.microphones[0].id, "mic-1");
+        assert_eq!(eff.payload.status.active_source_kind, "scheme");
+        assert_eq!(
+            eff.payload.status.active_source_id.as_deref(),
+            Some("builtin-speaker")
+        );
+        assert_eq!(eff.payload.config.active_scheme_id, "builtin-speaker");
+        assert!(eff.notification.is_some());
+
+        // Offline default speaker -> does NOT lie; reports actual headset as Scheme("builtin-headset") or ManualDevice
+        let audio_offline = Arc::new(MockAudio {
+            snapshot: std::sync::Mutex::new(AudioSnapshot {
+                speakers: vec![headset_spk],
+                microphones: vec![headset_mic],
+            }),
+        });
+        let mut cfg_offline = cfg.clone();
+        cfg_offline.active_scheme_id = "builtin-speaker".into();
+        let ctrl_offline = AppController::new_in_memory(audio_offline, procs, cfg_offline);
+        let eff_offline = ctrl_offline
+            .evaluate_and_apply(EvalReason::Startup)
+            .await
+            .unwrap();
+        assert_eq!(eff_offline.payload.status.active_source_kind, "manual");
+        assert_eq!(eff_offline.payload.status.active_source_name, "G5Plus Headset");
+        assert!(eff_offline.notification.is_none());
     }
 }

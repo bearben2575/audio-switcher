@@ -810,3 +810,95 @@ body,
 .spin {
   animation: spin-slow 0.9s linear infinite;
 }
+
+.nav-order-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.nav-order-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 10px 8px;
+  border-radius: 12px;
+  background: var(--bg-control);
+  border: 1px solid var(--border-hairline);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  position: relative;
+  transition: transform 120ms ease, border-color 120ms ease, background 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.nav-order-chip:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border-strong);
+}
+
+.nav-order-chip:active {
+  cursor: grabbing;
+}
+
+.nav-order-chip.is-dragging {
+  z-index: 5;
+  background: var(--bg-elevated);
+  border-color: var(--accent);
+  box-shadow: var(--shadow-pill);
+  transition: none;
+}
+
+.nav-order-chip.is-drop-target {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.nav-order-chip-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.nav-order-grip {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.nav-order-label {
+  white-space: nowrap;
+}
+
+.nav-order-chip-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.nav-order-rank {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+.nav-order-rank.is-first {
+  color: var(--accent);
+}
+
+.nav-order-arrows {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.nav-arrow-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+}

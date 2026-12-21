@@ -1,7 +1,7 @@
 {
   "name": "audio-switcher",
   "private": false,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Lightweight Apple-styled Windows audio device switcher with foreground scene automation, preset schemes, and zero-overhead tray daemon.",
   "repository": {
     "type": "git",

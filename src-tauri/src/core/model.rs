@@ -111,6 +111,42 @@ pub struct SceneRule {
     pub input_volume: Option<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NavTab {
+    Devices,
+    Schemes,
+    Scenes,
+    Settings,
+}
+
+pub const DEFAULT_NAV_TAB_ORDER: [NavTab; 4] = [
+    NavTab::Devices,
+    NavTab::Schemes,
+    NavTab::Scenes,
+    NavTab::Settings,
+];
+
+pub fn default_nav_tab_order() -> Vec<NavTab> {
+    DEFAULT_NAV_TAB_ORDER.to_vec()
+}
+
+/// Deduplicates entries and appends missing tabs in default order so no tab can disappear.
+pub fn normalize_nav_tab_order(order: &[NavTab]) -> Vec<NavTab> {
+    let mut normalized = Vec::with_capacity(DEFAULT_NAV_TAB_ORDER.len());
+    for &tab in order {
+        if !normalized.contains(&tab) {
+            normalized.push(tab);
+        }
+    }
+    for &tab in &DEFAULT_NAV_TAB_ORDER {
+        if !normalized.contains(&tab) {
+            normalized.push(tab);
+        }
+    }
+    normalized
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -125,6 +161,10 @@ pub struct AppSettings {
     pub remote_guard_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_nav_tab_order")]
+    pub nav_tab_order: Vec<NavTab>,
+    #[serde(default)]
+    pub restore_default_on_startup: bool,
     #[serde(default)]
     pub hotkey_cycle_schemes: Option<String>,
     #[serde(default)]
@@ -144,6 +184,8 @@ impl Default for AppSettings {
             scenes_paused: false,
             remote_guard_enabled: true,
             auto_check_updates: true,
+            nav_tab_order: default_nav_tab_order(),
+            restore_default_on_startup: false,
             hotkey_cycle_schemes: None,
             hotkey_switch_to_scene: None,
             hotkey_toggle_mic_mute: None,
@@ -194,4 +236,21 @@ pub struct AppStatePayload {
     pub audio: AudioSnapshot,
     pub config: PersistedConfig,
     pub status: EffectiveStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_nav_tab_order_dedups_and_fills_missing() {
+        assert_eq!(
+            normalize_nav_tab_order(&[]),
+            vec![NavTab::Devices, NavTab::Schemes, NavTab::Scenes, NavTab::Settings]
+        );
+        assert_eq!(
+            normalize_nav_tab_order(&[NavTab::Schemes, NavTab::Schemes, NavTab::Settings]),
+            vec![NavTab::Schemes, NavTab::Settings, NavTab::Devices, NavTab::Scenes]
+        );
+    }
 }

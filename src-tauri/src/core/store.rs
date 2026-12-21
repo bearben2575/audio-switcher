@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::core::model::{AppSettings, AudioDevice, AudioSnapshot, PersistedConfig, Scheme};
+use crate::core::model::{
+    normalize_nav_tab_order, AppSettings, AudioDevice, AudioSnapshot, PersistedConfig, Scheme,
+};
 
 pub fn config_dir_path() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -134,6 +136,7 @@ fn validate_config(mut cfg: PersistedConfig) -> Option<PersistedConfig> {
     {
         cfg.active_scheme_id = cfg.settings.default_scheme_id.clone();
     }
+    cfg.settings.nav_tab_order = normalize_nav_tab_order(&cfg.settings.nav_tab_order);
     Some(cfg)
 }
 

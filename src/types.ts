@@ -66,6 +66,30 @@ export interface SceneRule {
   inputVolume: number | null;
 }
 
+export type NavTab = "devices" | "schemes" | "scenes" | "settings";
+
+export const DEFAULT_NAV_TAB_ORDER: NavTab[] = [
+  "devices",
+  "schemes",
+  "scenes",
+  "settings",
+];
+
+export function normalizeNavTabOrder(order?: NavTab[] | null): NavTab[] {
+  const out: NavTab[] = [];
+  for (const tab of order ?? []) {
+    if (DEFAULT_NAV_TAB_ORDER.includes(tab) && !out.includes(tab)) {
+      out.push(tab);
+    }
+  }
+  for (const tab of DEFAULT_NAV_TAB_ORDER) {
+    if (!out.includes(tab)) {
+      out.push(tab);
+    }
+  }
+  return out;
+}
+
 export interface AppSettings {
   notificationsEnabled: boolean;
   sceneConflictPolicy: SceneConflictPolicy;
@@ -75,6 +99,8 @@ export interface AppSettings {
   scenesPaused: boolean;
   remoteGuardEnabled: boolean;
   autoCheckUpdates: boolean;
+  navTabOrder: NavTab[];
+  restoreDefaultOnStartup: boolean;
   hotkeyCycleSchemes: string | null;
   hotkeySwitchToScene: string | null;
   hotkeyToggleMicMute: string | null;

@@ -1,12 +1,36 @@
-import { useState } from "react";
-import { Download, ExternalLink, FolderOpen, RefreshCw, Upload } from "lucide-react";
+import { useRef, useState } from "react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  GripVertical,
+  Layers,
+  RefreshCw,
+  RotateCcw,
+  Settings as SettingsIcon,
+  Sliders,
+  Speaker,
+  Upload,
+} from "lucide-react";
 import {
   AppSettings,
+  DEFAULT_NAV_TAB_ORDER,
+  NavTab,
+  normalizeNavTabOrder,
   SceneConflictPolicy,
   Scheme,
   UpdateInfo,
   UpdateProgress,
 } from "../types";
+
+const NAV_TAB_LABELS: Record<NavTab, { label: string; icon: React.ReactNode }> = {
+  devices: { label: "设备", icon: <Speaker size={13} /> },
+  schemes: { label: "方案", icon: <Sliders size={13} /> },
+  scenes: { label: "场景", icon: <Layers size={13} /> },
+  settings: { label: "设置", icon: <SettingsIcon size={13} /> },
+};
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -124,6 +148,64 @@ export function SettingsView({
   const update = <K extends keyof AppSettings>(key: K, val: AppSettings[K]) => {
     onSaveSettings({ ...settings, [key]: val });
   };
+  const [draggingTab, setDraggingTab] = useState<NavTab | null>(null);
+  const [dragOverTab, setDragOverTab] = useState<NavTab | null>(null);
+  const [dragOffsetX, setDragOffsetX] = useState(0);
+  const dragPointerId = useRef<number | null>(null);
+  const dragStartX = useRef(0);
+  const draggingTabRef = useRef<NavTab | null>(null);
+  const dragOverTabRef = useRef<NavTab | null>(null);
+  const chipRefs = useRef<Partial<Record<NavTab, HTMLDivElement | null>>>({});
+  const navOrder = normalizeNavTabOrder(settings.navTabOrder);
+  const isDefaultNavOrder = navOrder.every((t, i) => t === DEFAULT_NAV_TAB_ORDER[i]);
+
+  const moveNavTab = (fromIndex: number, toIndex: number) => {
+    if (toIndex < 0 || toIndex >= navOrder.length || fromIndex === toIndex) return;
+    const next = [...navOrder];
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    update("navTabOrder", next);
+  };
+
+  const findHitNavTab = (clientX: number): NavTab | null => {
+    let nearest: NavTab | null = null;
+    let nearestDist = Number.POSITIVE_INFINITY;
+    for (const item of navOrder) {
+      const el = chipRefs.current[item];
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (clientX >= rect.left && clientX <= rect.right) {
+        return item;
+      }
+      const center = rect.left + rect.width / 2;
+      const dist = Math.abs(clientX - center);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearest = item;
+      }
+    }
+    return nearest;
+  };
+
+  const finishPointerDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragPointerId.current !== e.pointerId) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture was already released
+    }
+    const fromTab = draggingTabRef.current;
+    const toTab = dragOverTabRef.current;
+    if (fromTab && toTab && fromTab !== toTab) {
+      moveNavTab(navOrder.indexOf(fromTab), navOrder.indexOf(toTab));
+    }
+    dragPointerId.current = null;
+    draggingTabRef.current = null;
+    dragOverTabRef.current = null;
+    setDraggingTab(null);
+    setDragOverTab(null);
+    setDragOffsetX(0);
+  };
   const isUpdating =
     updateProgress !== null && updateProgress.phase !== "error";
   const targetAsset = updateInfo?.preferredAsset ?? null;
@@ -214,6 +296,113 @@ export function SettingsView({
 
       <div className="section-block">
         <div className="section-header">
+          <span className="section-title">右上角导航栏排列</span>
+          {!isDefaultNavOrder && (
+            <button
+              type="button"
+              className="btn compact"
+              onClick={() => update("navTabOrder", [...DEFAULT_NAV_TAB_ORDER])}
+            >
+              <RotateCcw size={12} />
+              恢复默认顺序
+            </button>
+          )}
+        </div>
+        <div className="settings-group">
+          <div
+            className="setting-row"
+            style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}
+          >
+            <div>
+              <div style={{ fontWeight: 500 }}>自定义导航按钮顺序</div>
+              <div className="setting-desc">
+                拖拽标签或点击左右箭头即时调整右上角排列并自动保存；打开窗口时默认进入排在第 1 位的页面
+              </div>
+            </div>
+            <div className="nav-order-strip">
+              {navOrder.map((item, idx) => {
+                const meta = NAV_TAB_LABELS[item];
+                const isDragging = draggingTab === item;
+                const isOver = dragOverTab === item && draggingTab !== item;
+                return (
+                  <div
+                    key={item}
+                    ref={(el) => {
+                      chipRefs.current[item] = el;
+                    }}
+                    className={`nav-order-chip ${isDragging ? "is-dragging" : ""} ${
+                      isOver ? "is-drop-target" : ""
+                    }`}
+                    style={
+                      isDragging
+                        ? { transform: `translateX(${dragOffsetX}px) scale(1.03)` }
+                        : undefined
+                    }
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      if ((e.target as HTMLElement).closest("button")) return;
+                      e.preventDefault();
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      dragPointerId.current = e.pointerId;
+                      dragStartX.current = e.clientX;
+                      draggingTabRef.current = item;
+                      dragOverTabRef.current = item;
+                      setDraggingTab(item);
+                      setDragOverTab(item);
+                      setDragOffsetX(0);
+                    }}
+                    onPointerMove={(e) => {
+                      if (dragPointerId.current !== e.pointerId || !draggingTabRef.current) return;
+                      setDragOffsetX(e.clientX - dragStartX.current);
+                      const hit = findHitNavTab(e.clientX);
+                      if (hit && hit !== dragOverTabRef.current) {
+                        dragOverTabRef.current = hit;
+                        setDragOverTab(hit);
+                      }
+                    }}
+                    onPointerUp={finishPointerDrag}
+                    onPointerCancel={finishPointerDrag}
+                  >
+                    <div className="nav-order-chip-head">
+                      <GripVertical size={13} className="nav-order-grip" />
+                      {meta.icon}
+                      <span className="nav-order-label">{meta.label}</span>
+                    </div>
+                    <div className="nav-order-chip-foot">
+                      <span className={`nav-order-rank ${idx === 0 ? "is-first" : ""}`}>
+                        {idx === 0 ? "#1 默认" : `#${idx + 1}`}
+                      </span>
+                      <div className="nav-order-arrows">
+                        <button
+                          type="button"
+                          className="btn icon-btn nav-arrow-btn"
+                          disabled={idx === 0}
+                          onClick={() => moveNavTab(idx, idx - 1)}
+                          title="向左移动"
+                        >
+                          <ArrowLeft size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn icon-btn nav-arrow-btn"
+                          disabled={idx === navOrder.length - 1}
+                          onClick={() => moveNavTab(idx, idx + 1)}
+                          title="向右移动"
+                        >
+                          <ArrowRight size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="section-block">
+        <div className="section-header">
           <span className="section-title">全局快捷键（点击输入框后直接按下组合键）</span>
         </div>
         <div className="settings-group">
@@ -259,6 +448,22 @@ export function SettingsView({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div className="setting-row">
+            <div>
+              <div style={{ fontWeight: 500 }}>重启 / 启动后自动还原到默认方案</div>
+              <div className="setting-desc">
+                电脑重启自启或重新打开程序时，自动切换为上方「默认兜底方案」（远程保护生效或设备离线时跳过）
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`switch ${settings.restoreDefaultOnStartup ? "on" : ""}`}
+              onClick={() => update("restoreDefaultOnStartup", !settings.restoreDefaultOnStartup)}
+            >
+              <span className="switch-knob" />
+            </button>
           </div>
 
           <div className="setting-row">

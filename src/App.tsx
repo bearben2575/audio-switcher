@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -8,6 +8,8 @@ import {
   AppSettings,
   AppStatePayload,
   AudioFlow,
+  NavTab,
+  normalizeNavTabOrder,
   SceneRule,
   Scheme,
   SwitchToSceneResult,
@@ -19,15 +21,21 @@ import { SchemesView } from "./components/SchemesView";
 import { ScenesView } from "./components/ScenesView";
 import { SettingsView } from "./components/SettingsView";
 
-type Tab = "devices" | "schemes" | "scenes" | "settings";
+const NAV_TAB_META: Record<NavTab, { label: string; icon: React.ReactNode }> = {
+  devices: { label: "设备", icon: <Speaker size={13} /> },
+  schemes: { label: "方案", icon: <Sliders size={13} /> },
+  scenes: { label: "场景", icon: <Layers size={13} /> },
+  settings: { label: "设置", icon: <SettingsIcon size={13} /> },
+};
 
 export function App() {
-  const [tab, setTab] = useState<Tab>("devices");
+  const [tab, setTab] = useState<NavTab>("devices");
+  const initialTabApplied = useRef(false);
   const [state, setState] = useState<AppStatePayload | null>(null);
   const [banner, setBanner] = useState<{ kind: "info" | "warn" | "error"; text: string } | null>(
     null
   );
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.4.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
@@ -43,7 +51,13 @@ export function App() {
 
   useEffect(() => {
     invoke<AppStatePayload>("get_app_state")
-      .then(setState)
+      .then((payload) => {
+        setState(payload);
+        if (!initialTabApplied.current) {
+          initialTabApplied.current = true;
+          setTab(normalizeNavTabOrder(payload.config.settings.navTabOrder)[0]);
+        }
+      })
       .catch((err) => showBanner("error", `读取设备状态失败: ${String(err)}`));
 
     invoke<string>("get_app_version")
@@ -312,39 +326,23 @@ export function App() {
         </div>
 
         <nav className="segmented" aria-label="视图切换">
-          <button
-            type="button"
-            className={`segmented-btn ${tab === "devices" ? "active" : ""}`}
-            onClick={() => setTab("devices")}
-          >
-            <Speaker size={13} />
-            设备
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${tab === "schemes" ? "active" : ""}`}
-            onClick={() => setTab("schemes")}
-          >
-            <Sliders size={13} />
-            方案
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${tab === "scenes" ? "active" : ""}`}
-            onClick={() => setTab("scenes")}
-          >
-            <Layers size={13} />
-            场景
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${tab === "settings" ? "active" : ""}`}
-            onClick={() => setTab("settings")}
-          >
-            <SettingsIcon size={13} />
-            设置
-            {updateInfo?.hasUpdate && <span className="tab-dot" title="发现新版本" />}
-          </button>
+          {normalizeNavTabOrder(state?.config.settings.navTabOrder).map((item) => {
+            const meta = NAV_TAB_META[item];
+            return (
+              <button
+                key={item}
+                type="button"
+                className={`segmented-btn ${tab === item ? "active" : ""}`}
+                onClick={() => setTab(item)}
+              >
+                {meta.icon}
+                {meta.label}
+                {item === "settings" && updateInfo?.hasUpdate && (
+                  <span className="tab-dot" title="发现新版本" />
+                )}
+              </button>
+            );
+          })}
         </nav>
       </header>
 
