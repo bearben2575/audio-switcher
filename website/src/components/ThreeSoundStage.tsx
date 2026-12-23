@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 
 export type StageAccent = "scheme" | "scene" | "override";
 
@@ -14,88 +13,148 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-interface Keyframe {
-  t: number;
-  x: number;
-  y: number;
-  z: number;
-  scale: number;
-  rotX: number;
-  rotZ: number;
-}
-
-// Hero puts the sculpture front-and-center on the right (`x: 1.78`) with dedicated open space;
-// as the user scrolls, it recedes smoothly into the upper-right periphery without crossing center text,
-// while the full-viewport GLSL acoustic wave provides continuous parallax depth across all sections.
-const KEYFRAMES: Keyframe[] = [
-  { t: 0.0, x: 1.78, y: 0.05, z: 5.4, scale: 1.0, rotX: 0.25, rotZ: 0.12 },
-  { t: 0.25, x: 3.9, y: 2.1, z: 10.8, scale: 0.42, rotX: 0.42, rotZ: 0.18 },
-  { t: 0.55, x: 4.35, y: 2.38, z: 11.4, scale: 0.36, rotX: 0.52, rotZ: 0.22 },
-  { t: 0.8, x: 4.1, y: 2.25, z: 11.2, scale: 0.38, rotX: 0.34, rotZ: 0.12 },
-  { t: 1.0, x: 0.0, y: 2.15, z: 9.4, scale: 0.52, rotX: 0.3, rotZ: 0.04 },
-];
-
-function sampleKeyframes(progress: number): Keyframe {
-  const p = Math.max(0, Math.min(1, progress));
-  for (let i = 0; i < KEYFRAMES.length - 1; i++) {
-    const a = KEYFRAMES[i];
-    const b = KEYFRAMES[i + 1];
-    if (p >= a.t && p <= b.t) {
-      const local = (p - a.t) / Math.max(0.0001, b.t - a.t);
-      const s = local * local * (3 - 2 * local);
-      return {
-        t: p,
-        x: lerp(a.x, b.x, s),
-        y: lerp(a.y, b.y, s),
-        z: lerp(a.z, b.z, s),
-        scale: lerp(a.scale, b.scale, s),
-        rotX: lerp(a.rotX, b.rotX, s),
-        rotZ: lerp(a.rotZ, b.rotZ, s),
-      };
-    }
-  }
-  return KEYFRAMES[KEYFRAMES.length - 1];
-}
-
-const WAVE_VERTEX_SHADER = /* glsl */ `
-  uniform float uTime;
-  uniform float uScroll;
-  uniform float uPulse;
-  uniform vec2 uPointer;
-  varying float vElevation;
+const VERTEX_SHADER = /* glsl */ `
   varying vec2 vUv;
-
   void main() {
     vUv = uv;
-    vec3 pos = position;
-    float d = length(pos.xy - uPointer * 2.5);
-    float wave1 = sin(pos.x * 0.55 + uTime * 1.05 + uScroll * 4.0) * 0.42;
-    float wave2 = cos(pos.y * 0.8 - uTime * 0.85 + pos.x * 0.25) * 0.28;
-    float ripple = sin(d * 2.2 - uTime * 2.6) * (0.14 + uPulse * 0.28) * exp(-d * 0.22);
-    float elev = wave1 + wave2 + ripple;
-    pos.z += elev;
-    vElevation = elev;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+    gl_Position = vec4(position.xy, 0.0, 1.0);
   }
 `;
 
-const WAVE_FRAGMENT_SHADER = /* glsl */ `
+// Domain-warped acoustic aurora ribbons + ultra-fine harmonic wave lines + film grain dither.
+// Zero solid meshes, zero clipping, zero occlusion across every section and viewport aspect ratio.
+const FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+
+  uniform float uTime;
+  uniform float uScroll;
+  uniform float uPulse;
+  uniform float uRippleTime;
+  uniform vec2 uResolution;
+  uniform vec2 uPointer;
+  uniform vec2 uRippleOrigin;
+  uniform vec3 uBgBase;
   uniform vec3 uColorA;
   uniform vec3 uColorB;
-  uniform float uOpacity;
-  varying float vElevation;
+  uniform vec3 uColorC;
+  uniform float uIsDark;
+
   varying vec2 vUv;
 
+  float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
+  float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }
+
+  float fbm(vec2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 4; i++) {
+      v += amp * noise(p);
+      p = rot * p * 2.02 + vec2(1.7, 9.2);
+      amp *= 0.5;
+    }
+    return v;
+  }
+
   void main() {
-    // Soft contour lines along elevation for a refined Apple-style acoustic mesh look
-    float contour = abs(fract(vElevation * 4.5) - 0.5);
-    float line = smoothstep(0.08, 0.0, contour) * 0.55;
-    float edgeFadeX = smoothstep(0.0, 0.22, vUv.x) * smoothstep(1.0, 0.78, vUv.x);
-    float edgeFadeY = smoothstep(0.0, 0.28, vUv.y) * smoothstep(1.0, 0.72, vUv.y);
-    float mask = edgeFadeX * edgeFadeY;
-    vec3 col = mix(uColorA, uColorB, clamp(vElevation * 0.75 + 0.5, 0.0, 1.0));
-    float alpha = (0.14 + line * 0.65) * mask * uOpacity;
-    gl_FragColor = vec4(col, alpha);
+    float aspect = uResolution.x / max(1.0, uResolution.y);
+    vec2 uv = vUv;
+    vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+    vec2 ptr = (uPointer - 0.5) * vec2(aspect, 1.0);
+
+    float t = uTime * 0.16;
+    float scrollShift = uScroll * 1.45;
+
+    // Gentle cursor field drift
+    vec2 q = p * 1.15 + vec2(t * 0.35, -scrollShift * 0.55);
+    q += ptr * 0.14;
+
+    float n1 = fbm(q + vec2(0.0, t * 0.4));
+    float n2 = fbm(q * 1.35 + vec2(n1 * 1.6, -t * 0.32));
+
+    // Soft aurora light ribbons (Apple / Linear atmospheric glow)
+    float heroBias = smoothstep(0.95, 0.0, uScroll);
+    vec2 centerA = vec2(mix(0.42, -0.35, uScroll) * aspect * 0.55, 0.12 + sin(t * 1.4) * 0.08);
+    vec2 centerB = vec2(mix(-0.28, 0.42, uScroll) * aspect * 0.55, -0.22 + cos(t * 1.1) * 0.07);
+    vec2 centerC = ptr * 0.65;
+
+    float glowA = exp(-dot(p - centerA, p - centerA) * 1.9);
+    float glowB = exp(-dot(p - centerB, p - centerB) * 1.6);
+    float glowC = exp(-dot(p - centerC, p - centerC) * 3.8);
+
+    // Flowing silk wave band modulated by noise
+    float band1 = exp(-pow((uv.y - (0.52 + 0.14 * sin(p.x * 1.7 + t * 2.2 - scrollShift * 1.8) + (n1 - 0.5) * 0.28)) * 3.4, 2.0));
+    float band2 = exp(-pow((uv.y - (0.38 + 0.12 * cos(p.x * 1.3 - t * 1.6 + scrollShift * 1.2) + (n2 - 0.5) * 0.26)) * 4.0, 2.0));
+
+    vec3 col = uBgBase;
+    if (uIsDark > 0.5) {
+      col += uColorA * (glowA * 0.32 + band1 * 0.16);
+      col += uColorB * (glowB * 0.24 + band2 * 0.13);
+      col += uColorC * (glowC * 0.16 + n2 * band1 * 0.10);
+    } else {
+      col = mix(col, uColorA, clamp(glowA * 0.14 + band1 * 0.08, 0.0, 0.22));
+      col = mix(col, uColorB, clamp(glowB * 0.11 + band2 * 0.06, 0.0, 0.18));
+      col = mix(col, uColorC, clamp(glowC * 0.09, 0.0, 0.12));
+    }
+
+    // Ultra-refined harmonic acoustic hairline waves (subtle & crisp, never retro wireframe)
+    float waveMask = smoothstep(-0.08, 0.45, uv.y) * smoothstep(1.05, 0.42, uv.y);
+    float lines = 0.0;
+    for (int i = 0; i < 6; i++) {
+      float fi = float(i);
+      float freq = 1.55 + fi * 0.28;
+      float speed = 0.65 + fi * 0.11;
+      float amp = (0.042 + fi * 0.008) * (1.0 + uPulse * 0.65);
+      float baseLine = 0.26 + fi * 0.075 - scrollShift * 0.06;
+      float wy = baseLine
+        + sin(p.x * freq + uTime * speed + fi * 0.85) * amp
+        + cos(p.x * (freq * 0.55) - uTime * (speed * 0.6) + fi) * amp * 0.45;
+      float dist = abs(uv.y - wy);
+      float line = smoothstep(0.0042, 0.0, dist);
+      float halo = smoothstep(0.028, 0.0, dist) * 0.16;
+      lines += (line * 0.55 + halo) * (1.0 - fi * 0.10);
+    }
+
+    vec3 lineCol = mix(uColorA, uColorC, clamp(n1 * 1.1, 0.0, 1.0));
+    float lineStrength = uIsDark > 0.5 ? (0.34 + heroBias * 0.18) : (0.19 + heroBias * 0.10);
+    col = mix(col, lineCol, clamp(lines * waveMask * lineStrength, 0.0, 0.65));
+
+    // Interactive radial acoustic pulse on device / scene / scheme clicks
+    vec2 rOrigin = (uRippleOrigin - 0.5) * vec2(aspect, 1.0);
+    float rDist = length(p - rOrigin);
+    float ringRadius = uRippleTime * 1.35;
+    float ringWidth = 0.045 + uRippleTime * 0.035;
+    float ring = exp(-pow((rDist - ringRadius) / max(0.001, ringWidth), 2.0));
+    ring *= uPulse * smoothstep(1.6, 0.0, uRippleTime);
+    col += mix(uColorC, vec3(1.0), 0.35) * ring * (uIsDark > 0.5 ? 0.38 : 0.22);
+
+    // Subtle edge vignette for depth & legibility
+    float vig = smoothstep(1.48, 0.35, length(p * vec2(0.82, 1.05)));
+    if (uIsDark > 0.5) {
+      col *= mix(0.68, 1.0, vig);
+    } else {
+      col = mix(vec3(0.955, 0.962, 0.980), col, mix(0.65, 1.0, vig));
+    }
+
+    // Fine static film-grain dither eliminates 8-bit gradient banding
+    float grain = (hash21(gl_FragCoord.xy + fract(uTime * 0.17) * 50.0) - 0.5) * (uIsDark > 0.5 ? 0.022 : 0.012);
+    col += grain;
+
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
   }
 `;
 
@@ -111,8 +170,8 @@ export function ThreeSoundStage({ theme, accentMode, energyPulse }: ThreeSoundSt
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: true,
-        alpha: true,
+        antialias: false,
+        alpha: false,
         powerPreference: "high-performance",
       });
     } catch {
@@ -121,265 +180,135 @@ export function ThreeSoundStage({ theme, accentMode, energyPulse }: ThreeSoundSt
 
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
-    // Real studio softbox reflections via PMREM + RoomEnvironment (eliminates flat plastic look)
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envTarget = pmrem.fromScene(roomEnv, 0.04);
-    scene.environment = envTarget.texture;
-    roomEnv.dispose();
-
-    const camera = new THREE.PerspectiveCamera(
-      42,
-      container.clientWidth / Math.max(1, container.clientHeight),
-      0.1,
-      60
-    );
-    camera.position.set(0, 0, 5.5);
-
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
-    keyLight.position.set(4, 5, 5);
-    scene.add(keyLight);
-
-    const accentLight = new THREE.PointLight(0x0a84ff, 12, 22);
-    accentLight.position.set(2.5, 1.8, 3.2);
-    scene.add(accentLight);
-
-    const rimLight = new THREE.PointLight(0x5e5ce6, 9, 22);
-    rimLight.position.set(-3.5, -2.0, 2.5);
-    scene.add(rimLight);
-
-    // 1. Deep Background GLSL Acoustic Silk Wave Surface
-    const waveGeo = new THREE.PlaneGeometry(22, 11, 140, 64);
-    const waveUniforms = {
+    const uniforms = {
       uTime: { value: 0 },
       uScroll: { value: 0 },
       uPulse: { value: 0 },
-      uPointer: { value: new THREE.Vector2(0, 0) },
+      uRippleTime: { value: 10 },
+      uResolution: { value: new THREE.Vector2(container.clientWidth, Math.max(1, container.clientHeight)) },
+      uPointer: { value: new THREE.Vector2(0.5, 0.5) },
+      uRippleOrigin: { value: new THREE.Vector2(0.68, 0.52) },
+      uBgBase: { value: new THREE.Color(0x05060b) },
       uColorA: { value: new THREE.Color(0x0a84ff) },
       uColorB: { value: new THREE.Color(0x5e5ce6) },
-      uOpacity: { value: 0.75 },
+      uColorC: { value: new THREE.Color(0x64d2ff) },
+      uIsDark: { value: 1.0 },
     };
-    const waveMat = new THREE.ShaderMaterial({
-      vertexShader: WAVE_VERTEX_SHADER,
-      fragmentShader: WAVE_FRAGMENT_SHADER,
-      uniforms: waveUniforms,
-      transparent: true,
+
+    const geo = new THREE.PlaneGeometry(2, 2);
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: VERTEX_SHADER,
+      fragmentShader: FRAGMENT_SHADER,
+      uniforms,
+      depthTest: false,
       depthWrite: false,
-      side: THREE.DoubleSide,
     });
-    const waveMesh = new THREE.Mesh(waveGeo, waveMat);
-    waveMesh.position.set(0, -1.7, -3.0);
-    waveMesh.rotation.x = -1.12;
-    scene.add(waveMesh);
-
-    // 2. Studio Acoustic Sculpture Rig
-    const rig = new THREE.Group();
-    scene.add(rig);
-
-    // Sculpted harmonic Möbius-like continuous TorusKnot (ultra-smooth 240x48 segments)
-    const knotGeo = new THREE.TorusKnotGeometry(0.84, 0.21, 240, 48, 2, 3);
-    const knotMat = new THREE.MeshPhysicalMaterial({
-      color: 0xe6ecf5,
-      metalness: 0.85,
-      roughness: 0.14,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.08,
-      envMapIntensity: 1.35,
-    });
-    const knot = new THREE.Mesh(knotGeo, knotMat);
-    rig.add(knot);
-
-    // Translucent frosted glass core inside the knot
-    const coreGeo = new THREE.SphereGeometry(0.46, 48, 48);
-    const coreMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0a84ff,
-      emissive: 0x0a84ff,
-      emissiveIntensity: 0.35,
-      metalness: 0.15,
-      roughness: 0.08,
-      clearcoat: 1.0,
-      transparent: true,
-      opacity: 0.82,
-    });
-    const core = new THREE.Mesh(coreGeo, coreMat);
-    rig.add(core);
-
-    // Sleek brushed titanium orbital rings
-    const ringMat = new THREE.MeshStandardMaterial({
-      color: 0xcbd5e1,
-      metalness: 0.92,
-      roughness: 0.16,
-      envMapIntensity: 1.2,
-    });
-    const ring1 = new THREE.Mesh(new THREE.TorusGeometry(1.52, 0.014, 24, 160), ringMat);
-    ring1.rotation.x = Math.PI * 0.44;
-    rig.add(ring1);
-
-    const ring2 = new THREE.Mesh(new THREE.TorusGeometry(1.78, 0.009, 24, 160), ringMat);
-    ring2.rotation.y = Math.PI * 0.32;
-    ring2.rotation.x = -Math.PI * 0.28;
-    rig.add(ring2);
-
-    // 28 smooth rounded sound capsules (Apple pill geometry, not sharp rectangular sticks)
-    const CAPSULE_COUNT = 28;
-    const capGeo = new THREE.CapsuleGeometry(0.022, 0.15, 8, 16);
-    const capMat = new THREE.MeshPhysicalMaterial({
-      color: 0x64d2ff,
-      emissive: 0x0a84ff,
-      emissiveIntensity: 0.35,
-      metalness: 0.4,
-      roughness: 0.18,
-      clearcoat: 0.9,
-      transparent: true,
-      opacity: 0.9,
-    });
-    const capsules = new THREE.InstancedMesh(capGeo, capMat, CAPSULE_COUNT);
-    rig.add(capsules);
-    const dummy = new THREE.Object3D();
+    scene.add(new THREE.Mesh(geo, mat));
 
     let targetScroll = 0;
     let smoothScroll = 0;
-    let pointerX = 0;
-    let pointerY = 0;
-    let smoothPointerX = 0;
-    let smoothPointerY = 0;
+    let pointerX = 0.5;
+    let pointerY = 0.5;
+    let smoothPointerX = 0.5;
+    let smoothPointerY = 0.5;
+    let lastRawPointerX = 0.68;
+    let lastRawPointerY = 0.52;
     let pulseBoost = 0;
+    let rippleTime = 10;
     let lastPulseProp = propsRef.current.energyPulse;
 
     const updateScrollTarget = () => {
-      const maxScroll = Math.max(
-        1,
-        document.documentElement.scrollHeight - window.innerHeight
-      );
+      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       targetScroll = Math.min(1, Math.max(0, window.scrollY / maxScroll));
     };
     updateScrollTarget();
 
     const onPointerMove = (e: PointerEvent) => {
-      pointerX = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
-      pointerY = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+      const nx = e.clientX / Math.max(1, window.innerWidth);
+      const ny = 1.0 - e.clientY / Math.max(1, window.innerHeight);
+      pointerX = nx;
+      pointerY = ny;
+      lastRawPointerX = nx;
+      lastRawPointerY = ny;
     };
 
     const onResize = () => {
       if (!container) return;
       const w = container.clientWidth;
       const h = Math.max(1, container.clientHeight);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      uniforms.uResolution.value.set(w, h);
     };
 
     window.addEventListener("scroll", updateScrollTarget, { passive: true });
     window.addEventListener("pointermove", onPointerMove, { passive: true });
     window.addEventListener("resize", onResize);
 
-    const accentColor = new THREE.Color(0x0a84ff);
-    const targetAccent = new THREE.Color(0x0a84ff);
-    const secondaryColor = new THREE.Color(0x5e5ce6);
+    const targetBg = new THREE.Color(0x05060b);
+    const targetA = new THREE.Color(0x0a84ff);
+    const targetB = new THREE.Color(0x5e5ce6);
+    const targetC = new THREE.Color(0x64d2ff);
+    let smoothIsDark = propsRef.current.theme === "dark" ? 1.0 : 0.0;
+
     const clock = new THREE.Clock();
+    let prevElapsed = 0;
     let rafId = 0;
 
     const animate = () => {
       rafId = requestAnimationFrame(animate);
       const elapsed = clock.getElapsedTime();
+      const dt = Math.min(0.1, elapsed - prevElapsed);
+      prevElapsed = elapsed;
 
       const { theme: curTheme, accentMode: curMode, energyPulse: curPulse } = propsRef.current;
       if (curPulse !== lastPulseProp) {
         lastPulseProp = curPulse;
         pulseBoost = 1.0;
+        rippleTime = 0.0;
+        uniforms.uRippleOrigin.value.set(lastRawPointerX, lastRawPointerY);
       }
-      pulseBoost = lerp(pulseBoost, 0, 0.055);
+
+      pulseBoost = lerp(pulseBoost, 0, Math.min(1, dt * 1.8));
+      rippleTime = Math.min(10, rippleTime + dt * 1.15);
 
       const isDark = curTheme === "dark";
+      smoothIsDark = lerp(smoothIsDark, isDark ? 1.0 : 0.0, 0.08);
+      targetBg.setHex(isDark ? 0x05060b : 0xf4f6fb);
+
       if (curMode === "scene") {
-        targetAccent.setHex(isDark ? 0x30d158 : 0x248a3d);
-        secondaryColor.setHex(0x64d2ff);
+        targetA.setHex(isDark ? 0x16a34a : 0x248a3d);
+        targetB.setHex(isDark ? 0x0284c7 : 0x0ea5e9);
+        targetC.setHex(isDark ? 0x4ade80 : 0x34c759);
       } else if (curMode === "override") {
-        targetAccent.setHex(isDark ? 0xff9f0a : 0xd97706);
-        secondaryColor.setHex(0xff375f);
+        targetA.setHex(isDark ? 0xd97706 : 0xea580c);
+        targetB.setHex(isDark ? 0xe11d48 : 0xf43f5e);
+        targetC.setHex(isDark ? 0xfbbf24 : 0xff9f0a);
       } else {
-        targetAccent.setHex(isDark ? 0x0a84ff : 0x0071e3);
-        secondaryColor.setHex(0x5e5ce6);
+        targetA.setHex(isDark ? 0x0a84ff : 0x0071e3);
+        targetB.setHex(isDark ? 0x5e5ce6 : 0x6366f1);
+        targetC.setHex(isDark ? 0x38bdf8 : 0x60a5fa);
       }
-      accentColor.lerp(targetAccent, 0.08);
 
-      // Adapt sculpture material cleanly between Light (Pearl Titanium) and Dark (Space Titanium)
-      knotMat.color.setHex(isDark ? 0x2c3242 : 0xe4e9f2);
-      knotMat.envMapIntensity = isDark ? 1.45 : 1.15;
-      ringMat.color.setHex(isDark ? 0x8e9bb0 : 0xbcc7d8);
+      uniforms.uBgBase.value.lerp(targetBg, 0.08);
+      uniforms.uColorA.value.lerp(targetA, 0.06);
+      uniforms.uColorB.value.lerp(targetB, 0.06);
+      uniforms.uColorC.value.lerp(targetC, 0.06);
+      uniforms.uIsDark.value = smoothIsDark;
 
-      coreMat.color.copy(accentColor);
-      coreMat.emissive.copy(accentColor);
-      coreMat.emissiveIntensity = (isDark ? 0.55 : 0.25) + pulseBoost * 0.65;
+      smoothScroll = lerp(smoothScroll, targetScroll, 0.07);
+      smoothPointerX = lerp(smoothPointerX, pointerX, 0.055);
+      smoothPointerY = lerp(smoothPointerY, pointerY, 0.055);
 
-      capMat.color.copy(accentColor).lerp(new THREE.Color(0xffffff), isDark ? 0.35 : 0.45);
-      capMat.emissive.copy(accentColor);
-      capMat.emissiveIntensity = (isDark ? 0.45 : 0.22) + pulseBoost * 0.55;
-
-      accentLight.color.copy(accentColor);
-      waveUniforms.uTime.value = elapsed;
-      waveUniforms.uScroll.value = smoothScroll;
-      waveUniforms.uPulse.value = pulseBoost;
-      waveUniforms.uPointer.value.set(smoothPointerX, -smoothPointerY);
-      waveUniforms.uColorA.value.copy(accentColor);
-      waveUniforms.uColorB.value.copy(secondaryColor);
-      waveUniforms.uOpacity.value = isDark ? 0.72 : 0.48;
-
-      smoothScroll = lerp(smoothScroll, targetScroll, 0.075);
-      smoothPointerX = lerp(smoothPointerX, pointerX, 0.06);
-      smoothPointerY = lerp(smoothPointerY, pointerY, 0.06);
-
-      const kf = sampleKeyframes(smoothScroll);
-      const isNarrow = window.innerWidth < 960;
-
-      // On narrow mobile screens, tuck the sculpture softly down/back behind hero spacing.
-      const targetX = isNarrow ? 0 : kf.x;
-      const targetY = isNarrow ? -0.95 : kf.y;
-      const targetScale = isNarrow ? kf.scale * 0.68 : kf.scale;
-
-      rig.position.x = targetX + smoothPointerX * 0.18;
-      rig.position.y = targetY - smoothPointerY * 0.14 + Math.sin(elapsed * 1.1) * 0.05;
-      rig.scale.setScalar(targetScale);
-
-      camera.position.z = kf.z;
-      camera.position.x = smoothPointerX * 0.15;
-      camera.position.y = -smoothPointerY * 0.1;
-
-      rig.rotation.x = kf.rotX + smoothPointerY * 0.14;
-      rig.rotation.z = kf.rotZ - smoothPointerX * 0.12;
-      rig.rotation.y = elapsed * 0.2 + smoothScroll * Math.PI * 1.25;
-
-      knot.rotation.z = Math.sin(elapsed * 0.4) * 0.12;
-      core.scale.setScalar(1 + Math.sin(elapsed * 2.2) * 0.04 + pulseBoost * 0.16);
-      ring1.rotation.z = elapsed * 0.28;
-      ring2.rotation.z = -elapsed * 0.22;
-
-      const calm = smoothScroll > 0.65 && smoothScroll < 0.88 ? 0.55 : 1.0;
-      for (let i = 0; i < CAPSULE_COUNT; i++) {
-        const theta = (i / CAPSULE_COUNT) * Math.PI * 2;
-        const r = 1.66;
-        const wave =
-          Math.abs(Math.sin(elapsed * 2.6 + i * 0.55)) * 0.75 +
-          Math.abs(Math.cos(elapsed * 1.8 - i * 0.35)) * 0.45 +
-          pulseBoost * 1.25;
-        const scaleY = (0.55 + wave * 1.15) * calm;
-        dummy.position.set(
-          Math.cos(theta) * r,
-          Math.sin(elapsed * 1.6 + i * 0.4) * 0.08,
-          Math.sin(theta) * r
-        );
-        dummy.rotation.set(0, -theta, 0);
-        dummy.scale.set(1, scaleY, 1);
-        dummy.updateMatrix();
-        capsules.setMatrixAt(i, dummy.matrix);
-      }
-      capsules.instanceMatrix.needsUpdate = true;
+      uniforms.uTime.value = elapsed;
+      uniforms.uScroll.value = smoothScroll;
+      uniforms.uPulse.value = pulseBoost;
+      uniforms.uRippleTime.value = rippleTime;
+      uniforms.uPointer.value.set(smoothPointerX, smoothPointerY);
 
       renderer.render(scene, camera);
     };
@@ -391,17 +320,8 @@ export function ThreeSoundStage({ theme, accentMode, energyPulse }: ThreeSoundSt
       window.removeEventListener("scroll", updateScrollTarget);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("resize", onResize);
-      envTarget.dispose();
-      pmrem.dispose();
-      waveGeo.dispose();
-      waveMat.dispose();
-      knotGeo.dispose();
-      knotMat.dispose();
-      coreGeo.dispose();
-      coreMat.dispose();
-      ringMat.dispose();
-      capGeo.dispose();
-      capMat.dispose();
+      geo.dispose();
+      mat.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

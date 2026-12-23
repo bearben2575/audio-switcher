@@ -22,6 +22,7 @@ import {
   Zap,
 } from "lucide-react";
 import { StageAccent, ThreeSoundStage } from "./components/ThreeSoundStage";
+import { HeroAppMockup } from "./components/HeroAppMockup";
 
 interface ReleaseAsset {
   name: string;
@@ -85,8 +86,8 @@ const RELEASE_HIGHLIGHTS: ReleaseNoteItem[] = [
     date: "2026-12-18",
     summary: "重启状态同步与稳定性修复",
     points: [
-      "启动与空闲评估优先校验真实默认设备与已保存方案，避免重启或修改设置后误显默认兜底方案。",
-      "补齐无线/USB 外设开机慢枚举同步与「保持当前不变」半指定方案匹配修复。",
+      "启动与空闲评估优先校验真实默认设备与已保存方案，避免重启或修改设置后误显默认兜底。",
+      "补齐无线/USB 外设开机慢枚举同步，修复半指定方案误判问题。",
     ],
   },
   {
@@ -356,12 +357,12 @@ export function App() {
             <h1 className="hero-title parallax-layer" data-parallax="-0.02">
               多音频外设切换，
               <br />
-              <span className="hero-gradient">本该如此无感而优雅。</span>
+              <span className="hero-gradient">本该无感而优雅。</span>
             </h1>
 
             <p className="hero-sub parallax-layer" data-parallax="0.02">
               告别慢如蜗牛的脚本与繁琐的 Windows 声音设置。直连系统 Core Audio 与硬件
-              VID/PID，前后台智能仲裁游戏、会议与音箱耳机，托盘后台仅占 4 MB 私有内存。
+              VID/PID，智能仲裁游戏、会议与音箱耳机，托盘后台仅占 4 MB 私有内存。
             </p>
 
             <div className="hero-cta">
@@ -396,7 +397,16 @@ export function App() {
             </div>
           </div>
 
-          <div className="hero-stage-spacer" aria-hidden="true" />
+          <HeroAppMockup
+            releaseTag={release.tag}
+            accentMode={effectiveMode}
+            activeSpeakerId={activeSpeakerId}
+            onSelectSpeaker={handleSelectSimDevice}
+            gameActive={gameActive}
+            meetingActive={meetingActive}
+            onToggleGame={handleToggleGame}
+            onToggleMeeting={handleToggleMeeting}
+          />
         </header>
 
         {/* CHAPTER 1: Native Enumeration & Highlight */}
@@ -433,7 +443,7 @@ export function App() {
             <div className="glass-panel reveal parallax-layer" data-parallax="-0.08">
               <div className="panel-header">
                 <span style={{ fontWeight: 600, fontSize: 13.5 }}>
-                  交互试玩：点击切换输出设备（同步驱动右侧/背景 3D 声场）
+                  交互试玩：点击切换输出设备（联动声场）
                 </span>
                 <span className="status-badge">原生接口</span>
               </div>
@@ -606,7 +616,7 @@ export function App() {
         <section id="features" className="chapter">
           <div className="reveal" style={{ textAlign: "center", maxWidth: 680, margin: "0 auto" }}>
             <div className="eyebrow">Built for Real Workflows</div>
-            <h2 className="section-heading">为桌面高频外设场景打磨的每一处细节</h2>
+            <h2 className="section-heading">为高频外设场景打磨的每一处细节</h2>
           </div>
 
           <div className="bento-grid">
@@ -636,7 +646,7 @@ export function App() {
               </div>
               <h3 className="bento-title">远程控制防抢占</h3>
               <p className="bento-text">
-                自动识别 Windows 远程桌面（RDP）或 UU 远程虚拟声卡接管，远程期间暂停自动抢切，不丢声音。
+                自动识别 RDP 与 UU 远程虚拟声卡接管，远程期间暂停自动抢切，确保声音稳定不断连。
               </p>
             </div>
 
@@ -666,7 +676,7 @@ export function App() {
               </div>
               <h3 className="bento-title">应用内一键更新</h3>
               <p className="bento-text">
-                启动静默检查 GitHub Releases 并强制校验 SHA-256，自动识别安装版与便携版原地覆盖重启。
+                启动静默检查 GitHub Releases 并强制校验 <span className="nowrap">SHA-256</span>，自动识别安装版与便携版原地覆盖重启。
               </p>
             </div>
 
@@ -696,7 +706,7 @@ export function App() {
               </div>
               <h3 className="bento-title">跨平台架构就绪</h3>
               <p className="bento-text">
-                核心仲裁与前后端完全解耦，平台层通过 Rust Trait 抽象，已为后续 macOS CoreAudio 预留接口。
+                核心仲裁与前后端完全解耦，平台层由 Rust Trait 抽象，已预留 macOS CoreAudio 扩展接口。
               </p>
             </div>
           </div>
@@ -822,7 +832,7 @@ export function App() {
         </section>
 
         <footer className="footer">
-          <span>Audio Switcher · MIT License · Built with Tauri v2, Rust &amp; Three.js</span>
+          <span>Audio Switcher · MIT License · Built with Tauri v2, Rust &amp; WebGL</span>
           <div style={{ display: "flex", gap: 18 }}>
             <a href={REPO_URL} target="_blank" rel="noreferrer">
               GitHub 仓库
