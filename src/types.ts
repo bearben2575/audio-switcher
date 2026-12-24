@@ -172,3 +172,33 @@ export interface UpdateProgress {
   percent: number;
   message: string;
 }
+
+export type DiagnosticSeverity = "ok" | "info" | "warn";
+
+export interface EndpointTopologyInfo {
+  name: string;
+  flow: AudioFlow;
+  hardwareKey: string;
+  isDefault: boolean;
+  isVirtual: boolean;
+  busType: string;
+  parentHubId: string | null;
+  parentHubName: string | null;
+  isBehindHub: boolean;
+  hubDeviceCount: number | null;
+  sampleRateHz: number | null;
+  channels: number | null;
+  bitsPerSample: number | null;
+  issueLevel: DiagnosticSeverity;
+  issues: string[];
+}
+
+export interface AudioDiagnosticsReport {
+  platform: string;
+  supported: boolean;
+  checkedAtMs: number;
+  overallSeverity: DiagnosticSeverity;
+  summary: string;
+  tips: string[];
+  devices: EndpointTopologyInfo[];
+}

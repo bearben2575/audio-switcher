@@ -1,3 +1,4 @@
+use crate::core::diagnostics::AudioDiagnosticsReport;
 use crate::core::model::{AudioDevice, AudioFlow, AudioSnapshot, ProcessInfo};
 
 #[cfg(windows)]
@@ -33,6 +34,8 @@ pub trait AudioBackend: Send + Sync {
     ) -> Result<(), String>;
     fn set_endpoint_volume(&self, device_id: &str, volume_percent: u8) -> Result<(), String>;
     fn set_endpoint_mute(&self, device_id: &str, muted: bool) -> Result<(), String>;
+    /// Inspects active audio endpoint bus/hub topology and formats on demand (zero background overhead).
+    fn collect_port_diagnostics(&self) -> Result<AudioDiagnosticsReport, String>;
 }
 
 /// Cross-platform process list, foreground window, and remote session observer.

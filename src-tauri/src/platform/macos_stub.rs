@@ -1,3 +1,4 @@
+use crate::core::diagnostics::{build_diagnostics_report, now_epoch_ms, AudioDiagnosticsReport};
 use crate::core::model::{AudioFlow, AudioSnapshot, ProcessInfo};
 use crate::platform::{AudioBackend, ProcessObserver, ProcessSnapshot};
 
@@ -24,6 +25,16 @@ impl AudioBackend for MacosAudioBackend {
 
     fn set_endpoint_mute(&self, _device_id: &str, _muted: bool) -> Result<(), String> {
         Err("macOS CoreAudio backend not yet compiled on this platform".into())
+    }
+
+    fn collect_port_diagnostics(&self) -> Result<AudioDiagnosticsReport, String> {
+        Ok(build_diagnostics_report(
+            "macos",
+            false,
+            now_epoch_ms(),
+            Vec::new(),
+            Some("macOS 端口拓扑检测接口已预留（待接入 CoreAudio / IOKit 后启用）"),
+        ))
     }
 }
 

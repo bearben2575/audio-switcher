@@ -1,11 +1,15 @@
 import { useRef, useState } from "react";
 import {
+  Activity,
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  CheckCircle2,
   Download,
   ExternalLink,
   FolderOpen,
   GripVertical,
+  Info,
   Layers,
   RefreshCw,
   RotateCcw,
@@ -16,7 +20,9 @@ import {
 } from "lucide-react";
 import {
   AppSettings,
+  AudioDiagnosticsReport,
   DEFAULT_NAV_TAB_ORDER,
+  EndpointTopologyInfo,
   NavTab,
   normalizeNavTabOrder,
   SceneConflictPolicy,
@@ -47,6 +53,68 @@ interface SettingsViewProps {
   onCheckUpdate: () => void;
   onInstallUpdate: (preferInstaller?: boolean) => void;
   onOpenReleasePage: (url?: string) => void;
+  diagnosticsReport: AudioDiagnosticsReport | null;
+  diagnosticsRunning: boolean;
+  diagnosticsError: string | null;
+  onRunDiagnostics: () => void;
+}
+
+function formatDiagTime(ms: number): string {
+  if (!ms) return "";
+  try {
+    return new Date(ms).toLocaleTimeString("zh-CN", {
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function formatBusLabel(busType: string): string {
+  switch (busType) {
+    case "USB":
+      return "USB";
+    case "Bluetooth":
+      return "蓝牙";
+    case "HDMI/DP":
+      return "HDMI/DP";
+    case "Built-in":
+      return "板载声卡";
+    case "Virtual":
+      return "虚拟设备";
+    default:
+      return "未知总线";
+  }
+}
+
+function formatDeviceSpec(dev: EndpointTopologyInfo): string {
+  const parts: string[] = [];
+  if (dev.sampleRateHz) parts.push(`${dev.sampleRateHz} Hz`);
+  if (dev.channels) parts.push(`${dev.channels} ch`);
+  if (dev.bitsPerSample) parts.push(`${dev.bitsPerSample} bit`);
+  return parts.join(" · ");
+}
+
+function formatTopologyText(dev: EndpointTopologyInfo): string {
+  if (dev.isVirtual) return "软件虚拟端点（不占用物理接口）";
+  if (dev.busType === "USB") {
+    if (dev.isBehindHub) {
+      const hub = dev.parentHubName || "USB 集线器";
+      const cnt = dev.hubDeviceCount !== null ? `共 ${dev.hubDeviceCount} 个设备` : "经过集线器";
+      return `经由非根集线器：${hub}（${cnt}）`;
+    }
+    if (dev.parentHubName) {
+      return `直连 ${dev.parentHubName}`;
+    }
+    return "USB 根控制器直连";
+  }
+  if (dev.busType === "Bluetooth") return "无线蓝牙连接";
+  if (dev.busType === "HDMI/DP") return "显卡数字音频通道";
+  if (dev.busType === "Built-in") return "主板集成音频通道";
+  return "未识别物理总线";
 }
 
 function formatBytes(bytes: number): string {
@@ -144,6 +212,10 @@ export function SettingsView({
   onCheckUpdate,
   onInstallUpdate,
   onOpenReleasePage,
+  diagnosticsReport,
+  diagnosticsRunning,
+  diagnosticsError,
+  onRunDiagnostics,
 }: SettingsViewProps) {
   const update = <K extends keyof AppSettings>(key: K, val: AppSettings[K]) => {
     onSaveSettings({ ...settings, [key]: val });
@@ -514,6 +586,116 @@ export function SettingsView({
                 导入
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="section-block">
+        <div className="section-header">
+          <span className="section-title">接口与音频诊断</span>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="btn compact"
+              disabled={diagnosticsRunning}
+              onClick={onRunDiagnostics}
+            >
+              <RefreshCw size={12} className={diagnosticsRunning ? "spin" : ""} />
+              {diagnosticsRunning
+                ? "检测中..."
+                : diagnosticsReport
+                ? "重新检测"
+                : "开始检测"}
+            </button>
+          </div>
+        </div>
+        <div className="settings-group">
+          <div
+            className="setting-row"
+            style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}
+          >
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+              <Activity size={15} style={{ marginTop: 2, color: "var(--accent)", flexShrink: 0 }} />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontWeight: 500 }}>USB 接口拓扑与音频格式体检</div>
+                <div className="setting-desc">
+                  仅在点击检测时读取一次（零后台驻留占用），排查多设备共用非根 USB Hub、多声道带宽敏感、采样率不一致等问题；已预留跨平台接口以兼容后续 macOS。
+                </div>
+              </div>
+            </div>
+
+            {diagnosticsError && <div className="update-error">{diagnosticsError}</div>}
+
+            {diagnosticsReport && (
+              <>
+                <div className={`diag-summary is-${diagnosticsReport.overallSeverity}`}>
+                  <div className="diag-summary-head">
+                    {diagnosticsReport.overallSeverity === "warn" ? (
+                      <AlertTriangle size={14} />
+                    ) : diagnosticsReport.overallSeverity === "ok" ? (
+                      <CheckCircle2 size={14} />
+                    ) : (
+                      <Info size={14} />
+                    )}
+                    <span className="diag-summary-text">{diagnosticsReport.summary}</span>
+                  </div>
+                  <div className="diag-summary-meta">
+                    <span className="badge muted">
+                      {diagnosticsReport.platform === "macos"
+                        ? "macOS"
+                        : diagnosticsReport.platform === "windows"
+                        ? "Windows"
+                        : diagnosticsReport.platform}
+                    </span>
+                    {formatDiagTime(diagnosticsReport.checkedAtMs) && (
+                      <span>{formatDiagTime(diagnosticsReport.checkedAtMs)}</span>
+                    )}
+                  </div>
+                </div>
+
+                {diagnosticsReport.tips.length > 0 && (
+                  <ul className="diag-tips">
+                    {diagnosticsReport.tips.map((tip, i) => (
+                      <li key={i}>{tip}</li>
+                    ))}
+                  </ul>
+                )}
+
+                {diagnosticsReport.supported && diagnosticsReport.devices.length > 0 && (
+                  <div className="diag-list">
+                    {diagnosticsReport.devices.map((dev, i) => {
+                      const spec = formatDeviceSpec(dev);
+                      return (
+                        <div key={`${dev.flow}-${dev.name}-${i}`} className="diag-row">
+                          <div className="diag-row-top">
+                            <span className="diag-dev-name">{dev.name}</span>
+                            <div className="diag-badges">
+                              {dev.isDefault && <span className="badge primary">默认</span>}
+                              <span className="badge muted">
+                                {dev.flow === "render" ? "扬声器" : "麦克风"}
+                              </span>
+                              <span className="badge muted">{formatBusLabel(dev.busType)}</span>
+                            </div>
+                          </div>
+                          <div className="diag-meta">
+                            <span>{formatTopologyText(dev)}</span>
+                            {spec && <span> · {spec}</span>}
+                          </div>
+                          {dev.issues.map((issue, idx) => (
+                            <div
+                              key={idx}
+                              className={`diag-issue is-${dev.issueLevel}`}
+                            >
+                              {issue}
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
           </div>
         </div>
       </div>

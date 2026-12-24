@@ -126,7 +126,8 @@ pub fn refresh_tray(app: &AppHandle<Wry>, payload: &AppStatePayload) {
             ""
         };
         let tip = format!(
-            "Audio Switcher{}\n{}\n输出: {}\n麦克风: {}{}",
+            "Audio Switcher v{}{}\n{}\n输出: {}\n麦克风: {}{}",
+            crate::core::updater::DISPLAY_VERSION,
             mode_note,
             payload.status.active_source_name,
             payload.status.current_output_name,
@@ -149,7 +150,10 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("Audio Switcher")
+        .tooltip(format!(
+            "Audio Switcher v{}",
+            crate::core::updater::DISPLAY_VERSION
+        ))
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,

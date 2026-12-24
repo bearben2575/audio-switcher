@@ -7,6 +7,7 @@ import { Layers, RotateCcw, Settings as SettingsIcon, Sliders, Speaker } from "l
 import {
   AppSettings,
   AppStatePayload,
+  AudioDiagnosticsReport,
   AudioFlow,
   NavTab,
   normalizeNavTabOrder,
@@ -35,12 +36,15 @@ export function App() {
   const [banner, setBanner] = useState<{ kind: "info" | "warn" | "error"; text: string } | null>(
     null
   );
-  const [appVersion, setAppVersion] = useState("0.4.0");
+  const [appVersion, setAppVersion] = useState("0.4.2");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [diagnosticsReport, setDiagnosticsReport] = useState<AudioDiagnosticsReport | null>(null);
+  const [diagnosticsRunning, setDiagnosticsRunning] = useState(false);
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
 
   const showBanner = (kind: "info" | "warn" | "error", text: string) => {
     setBanner({ kind, text });
@@ -275,6 +279,21 @@ export function App() {
     }
   };
 
+  const handleRunDiagnostics = async () => {
+    setDiagnosticsRunning(true);
+    setDiagnosticsError(null);
+    try {
+      const report = await invoke<AudioDiagnosticsReport>("run_port_diagnostics");
+      setDiagnosticsReport(report);
+    } catch (err) {
+      const msg = String(err);
+      setDiagnosticsError(msg);
+      showBanner("error", `接口诊断失败: ${msg}`);
+    } finally {
+      setDiagnosticsRunning(false);
+    }
+  };
+
   const isScene = state?.status.activeSourceKind === "scene";
   const isManual = state?.status.activeSourceKind === "manual";
   const isOverride = state?.status.mode.kind === "manualOverride";
@@ -429,6 +448,10 @@ export function App() {
             onCheckUpdate={handleCheckUpdate}
             onInstallUpdate={handleInstallUpdate}
             onOpenReleasePage={handleOpenReleasePage}
+            diagnosticsReport={diagnosticsReport}
+            diagnosticsRunning={diagnosticsRunning}
+            diagnosticsError={diagnosticsError}
+            onRunDiagnostics={handleRunDiagnostics}
           />
         )}
       </main>

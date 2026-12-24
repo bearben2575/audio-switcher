@@ -902,3 +902,144 @@ body,
   height: 22px;
   padding: 0;
 }
+
+/* Port & Audio Diagnostics */
+.diag-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-control);
+}
+
+.diag-summary.is-ok {
+  background: var(--green-soft);
+  border-color: rgba(52, 199, 89, 0.32);
+  color: var(--text-primary);
+}
+
+.diag-summary.is-ok .diag-summary-head svg {
+  color: var(--green);
+}
+
+.diag-summary.is-info {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.diag-summary.is-info .diag-summary-head svg {
+  color: var(--accent);
+}
+
+.diag-summary.is-warn {
+  background: var(--orange-soft);
+  border-color: rgba(255, 149, 0, 0.38);
+  color: var(--text-primary);
+}
+
+.diag-summary.is-warn .diag-summary-head svg {
+  color: var(--orange);
+}
+
+.diag-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.diag-summary-text {
+  line-height: 1.4;
+}
+
+.diag-summary-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.diag-tips {
+  margin: 0;
+  padding: 8px 12px 8px 26px;
+  border-radius: 10px;
+  background: var(--bg-control);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.diag-tips li + li {
+  margin-top: 3px;
+}
+
+.diag-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.diag-row {
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.diag-row:last-child {
+  border-bottom: none;
+}
+
+.diag-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.diag-dev-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.diag-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.diag-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.diag-issue {
+  font-size: 11.5px;
+  line-height: 1.45;
+  margin-top: 1px;
+  color: var(--text-secondary);
+}
+
+.diag-issue.is-warn {
+  color: var(--orange);
+  font-weight: 500;
+}

@@ -9,7 +9,10 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Base SemVer string (`X.Y.Z`) used strictly for update comparisons and HTTP User-Agent.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Display version string: exact `X.Y.Z` on official releases, or `X.Y.Z-dev+YYYYMMDD-HHMM` on local builds.
+pub const DISPLAY_VERSION: &str = env!("APP_DISPLAY_VERSION");
 pub const RELEASES_PAGE_URL: &str = "https://github.com/bearben2575/audio-switcher/releases";
 const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/bearben2575/audio-switcher/releases/latest";
@@ -221,7 +224,7 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
     };
 
     Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.to_string(),
+        current_version: DISPLAY_VERSION.to_string(),
         latest_version: latest_version.clone(),
         has_update,
         release_name: rel.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("v{latest_version}")),
@@ -616,5 +619,11 @@ FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210 *audio-switcher
         );
         assert!(!validate_github_page_url("https://evil.example/foo"));
         assert!(validate_github_page_url(RELEASES_PAGE_URL));
+    }
+
+    #[test]
+    fn display_version_starts_with_base_version() {
+        assert!(!DISPLAY_VERSION.is_empty());
+        assert!(DISPLAY_VERSION.starts_with(CURRENT_VERSION));
     }
 }

@@ -10,6 +10,8 @@ use crate::core::arbiter::{
     pick_winning_scene, resolve_device, scheme_devices_online, scheme_input_target_label,
     scheme_matches_audio, scheme_output_target_label, ActiveSource, SwitchToSceneResult,
 };
+use crate::core::diagnostics::AudioDiagnosticsReport;
+use crate::core::logger::{log_line, summarize_audio};
 use crate::core::model::{
     normalize_nav_tab_order, AppSettings, AppStatePayload, AudioFlow, AudioSnapshot,
     EffectiveStatus, PersistedConfig, ProcessInfo, RuntimeMode, SceneRule, SceneTriggerMode,
@@ -351,6 +353,7 @@ impl AppController {
         let now_ms = self.now_ms();
         let mut guard = self.inner.lock().await;
         let remote = is_remote_audio_active(&fresh, os_remote);
+        let prev_summary = summarize_audio(&guard.last_audio);
         let audio_diff = guard.last_audio != fresh || guard.last_remote_active != remote;
         guard.last_audio = fresh;
         guard.last_remote_active = remote;
@@ -361,6 +364,15 @@ impl AppController {
 
         // Detect external OS Sound panel change when idle so UI status stays truthful.
         Self::sync_idle_source_with_audio(&mut guard, now_ms);
+        log_line(
+            "AUDIO_DIFF",
+            &format!(
+                "remote={remote} source={:?}({}) | before=[{prev_summary}] | after=[{}]",
+                guard.last_source,
+                guard.last_source_name,
+                summarize_audio(&guard.last_audio)
+            ),
+        );
 
         let should_reeval = !guard.config.settings.scenes_paused
             && guard
@@ -381,6 +393,22 @@ impl AppController {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         procs
+    }
+
+    pub async fn run_port_diagnostics(&self) -> Result<AudioDiagnosticsReport, String> {
+        let report = self.audio.collect_port_diagnostics()?;
+        log_line(
+            "DIAG",
+            &format!(
+                "platform={} supported={} severity={:?} devices={} summary={}",
+                report.platform,
+                report.supported,
+                report.overall_severity,
+                report.devices.len(),
+                report.summary
+            ),
+        );
+        Ok(report)
     }
 
     fn apply_volumes_if_set(
@@ -553,6 +581,19 @@ impl AppController {
 
         let state_changed = Self::mark_signature(g);
 
+        if reason == EvalReason::Startup || changed_audio || (source_changed && is_scene_now) {
+            log_line(
+                "EVAL",
+                &format!(
+                    "reason={reason:?} apply={should_apply_endpoints} changed_audio={changed_audio} restore_default={} remote={remote_active} source={:?}({}) | audio=[{}]",
+                    g.config.settings.restore_default_on_startup,
+                    g.last_source,
+                    g.last_source_name,
+                    summarize_audio(&g.last_audio)
+                ),
+            );
+        }
+
         let allow_startup_notif = startup_restore_default && restored_default_ok && changed_audio;
         let notification = if g.config.settings.notifications_enabled
             && (changed_audio || (source_changed && is_scene_now))
@@ -592,8 +633,31 @@ impl AppController {
         flow: AudioFlow,
         device_id: &str,
     ) -> Result<EvalEffect, String> {
-        self.audio.set_default_device(flow, device_id, true)?;
+        let t0 = Instant::now();
+        let before = self
+            .audio
+            .list_devices()
+            .map(|s| summarize_audio(&s))
+            .unwrap_or_else(|_| "unavailable".into());
+        if let Err(err) = self.audio.set_default_device(flow, device_id, true) {
+            log_line(
+                "MANUAL_SWITCH",
+                &format!(
+                    "ERR flow={flow:?} target={device_id} elapsed={}ms err={err}",
+                    t0.elapsed().as_millis()
+                ),
+            );
+            return Err(err);
+        }
         let audio = self.audio.list_devices()?;
+        log_line(
+            "MANUAL_SWITCH",
+            &format!(
+                "flow={flow:?} target={device_id} elapsed={}ms | before=[{before}] | after=[{}]",
+                t0.elapsed().as_millis(),
+                summarize_audio(&audio)
+            ),
+        );
 
         let (need_scan, need_paths, need_titles) = {
             let guard = self.inner.lock().await;
@@ -723,11 +787,21 @@ impl AppController {
                 .unwrap_or(0);
             schemes[(cur_idx + 1) % schemes.len()].id.clone()
         };
-        self.activate_scheme(&next_id).await
+        self.activate_scheme_with_trigger(&next_id, "hotkey").await
     }
 
     pub async fn activate_scheme(&self, scheme_id: &str) -> Result<EvalEffect, String> {
+        self.activate_scheme_with_trigger(scheme_id, "api").await
+    }
+
+    pub async fn activate_scheme_with_trigger(
+        &self,
+        scheme_id: &str,
+        trigger: &str,
+    ) -> Result<EvalEffect, String> {
+        let t0 = Instant::now();
         let audio = self.audio.list_devices()?;
+        let before_summary = summarize_audio(&audio);
         let (need_scan, need_paths, need_titles, scheme) = {
             let guard = self.inner.lock().await;
             let scheme = guard
@@ -758,23 +832,66 @@ impl AppController {
 
         if out_dev.is_none() {
             if let Some(label) = scheme_output_target_label(&scheme) {
-                return Err(format!("方案「{}」配置的扬声器当前未连接：{label}", scheme.name));
+                let err = format!("方案「{}」配置的扬声器当前未连接：{label}", scheme.name);
+                log_line("SCHEME_SWITCH", &format!("trigger={trigger} scheme={} ERR {err}", scheme.id));
+                return Err(err);
             }
         }
         if in_dev.is_none() {
             if let Some(label) = scheme_input_target_label(&scheme) {
-                return Err(format!("方案「{}」配置的麦克风当前未连接：{label}", scheme.name));
+                let err = format!("方案「{}」配置的麦克风当前未连接：{label}", scheme.name);
+                log_line("SCHEME_SWITCH", &format!("trigger={trigger} scheme={} ERR {err}", scheme.id));
+                return Err(err);
             }
         }
 
+        // Skip redundant IPolicyConfig::set_default_endpoint broadcasts when a side already matches.
+        let mut out_action = "keep";
         if let Some(ref d) = out_dev {
-            self.audio
-                .set_default_device(AudioFlow::Render, &d.id, scheme.sync_comm_role)?;
+            let already_ok = d.is_default && (!scheme.sync_comm_role || d.is_comm_default);
+            if already_ok {
+                out_action = "already_ok";
+            } else {
+                if let Err(err) =
+                    self.audio
+                        .set_default_device(AudioFlow::Render, &d.id, scheme.sync_comm_role)
+                {
+                    log_line(
+                        "SCHEME_SWITCH",
+                        &format!(
+                            "trigger={trigger} scheme={}({}) out={} ERR {err}",
+                            scheme.id, scheme.name, d.id
+                        ),
+                    );
+                    return Err(err);
+                }
+                out_action = "switched";
+            }
         }
+
+        let mut in_action = "keep";
         if let Some(ref d) = in_dev {
-            self.audio
-                .set_default_device(AudioFlow::Capture, &d.id, scheme.sync_comm_role)?;
+            let already_ok = d.is_default && (!scheme.sync_comm_role || d.is_comm_default);
+            if already_ok {
+                in_action = "already_ok";
+            } else {
+                if let Err(err) =
+                    self.audio
+                        .set_default_device(AudioFlow::Capture, &d.id, scheme.sync_comm_role)
+                {
+                    log_line(
+                        "SCHEME_SWITCH",
+                        &format!(
+                            "trigger={trigger} scheme={}({}) in={} ERR {err}",
+                            scheme.id, scheme.name, d.id
+                        ),
+                    );
+                    return Err(err);
+                }
+                in_action = "switched";
+            }
         }
+
         self.apply_volumes_if_set(
             out_dev.as_ref().map(|d| d.id.as_str()),
             scheme.output_volume,
@@ -783,6 +900,17 @@ impl AppController {
         );
 
         let refreshed = self.audio.list_devices()?;
+        log_line(
+            "SCHEME_SWITCH",
+            &format!(
+                "trigger={trigger} scheme={}({}) sync_comm={} out={out_action} in={in_action} elapsed={}ms | before=[{before_summary}] | after=[{}]",
+                scheme.id,
+                scheme.name,
+                scheme.sync_comm_role,
+                t0.elapsed().as_millis(),
+                summarize_audio(&refreshed)
+            ),
+        );
         let procs = self
             .processes
             .snapshot_for_eval(need_scan, need_paths, need_titles);
@@ -1161,6 +1289,16 @@ mod tests {
                 }
             }
             Ok(())
+        }
+
+        fn collect_port_diagnostics(&self) -> Result<AudioDiagnosticsReport, String> {
+            Ok(crate::core::diagnostics::build_diagnostics_report(
+                "mock",
+                true,
+                0,
+                Vec::new(),
+                None,
+            ))
         }
     }
 
@@ -1703,5 +1841,126 @@ mod tests {
         assert_eq!(eff_offline.payload.status.active_source_kind, "manual");
         assert_eq!(eff_offline.payload.status.active_source_name, "G5Plus Headset");
         assert!(eff_offline.notification.is_none());
+    }
+
+    #[tokio::test]
+    async fn activate_scheme_skips_redundant_endpoint_switches() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingAudio {
+            inner: MockAudio,
+            set_calls: AtomicUsize,
+        }
+
+        impl AudioBackend for CountingAudio {
+            fn list_devices(&self) -> Result<AudioSnapshot, String> {
+                self.inner.list_devices()
+            }
+            fn set_default_device(
+                &self,
+                flow: AudioFlow,
+                device_id: &str,
+                include_comm: bool,
+            ) -> Result<(), String> {
+                self.set_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.set_default_device(flow, device_id, include_comm)
+            }
+            fn set_endpoint_volume(&self, id: &str, vol: u8) -> Result<(), String> {
+                self.inner.set_endpoint_volume(id, vol)
+            }
+            fn set_endpoint_mute(&self, id: &str, muted: bool) -> Result<(), String> {
+                self.inner.set_endpoint_mute(id, muted)
+            }
+            fn collect_port_diagnostics(&self) -> Result<AudioDiagnosticsReport, String> {
+                self.inner.collect_port_diagnostics()
+            }
+        }
+
+        let audio = Arc::new(CountingAudio {
+            inner: MockAudio {
+                snapshot: std::sync::Mutex::new(AudioSnapshot {
+                    speakers: vec![
+                        AudioDevice {
+                            id: "spk-1".into(),
+                            hardware_key: "USB\\VID_35BB&PID_B001".into(),
+                            name: "Speaker".into(),
+                            flow: AudioFlow::Render,
+                            is_default: true,
+                            is_comm_default: true,
+                            is_virtual: false,
+                            volume_percent: Some(50),
+                            is_muted: false,
+                        },
+                        AudioDevice {
+                            id: "hs-1".into(),
+                            hardware_key: "USB\\VID_2D99&PID_0028".into(),
+                            name: "Headset".into(),
+                            flow: AudioFlow::Render,
+                            is_default: false,
+                            is_comm_default: false,
+                            is_virtual: false,
+                            volume_percent: Some(50),
+                            is_muted: false,
+                        },
+                    ],
+                    microphones: vec![
+                        AudioDevice {
+                            id: "mic-1".into(),
+                            hardware_key: "USB\\VID_35BB&PID_B001".into(),
+                            name: "Speaker Mic".into(),
+                            flow: AudioFlow::Capture,
+                            is_default: true,
+                            is_comm_default: true,
+                            is_virtual: false,
+                            volume_percent: Some(80),
+                            is_muted: false,
+                        },
+                        AudioDevice {
+                            id: "mic-2".into(),
+                            hardware_key: "USB\\VID_2D99&PID_0028".into(),
+                            name: "Headset Mic".into(),
+                            flow: AudioFlow::Capture,
+                            is_default: false,
+                            is_comm_default: false,
+                            is_virtual: false,
+                            volume_percent: Some(80),
+                            is_muted: false,
+                        },
+                    ],
+                }),
+            },
+            set_calls: AtomicUsize::new(0),
+        });
+        let procs = Arc::new(MockProcs {
+            snapshot: std::sync::Mutex::new(ProcessSnapshot {
+                running_processes: vec![],
+                effective_foreground_pid: None,
+                effective_foreground_name: None,
+                effective_foreground_title: None,
+            }),
+        });
+        let cfg = crate::core::store::default_config(&audio.list_devices().unwrap());
+        let ctrl = AppController::new_in_memory(audio.clone(), procs, cfg);
+
+        // Already on speaker & mic -> 0 set_default_device calls!
+        let _ = ctrl
+            .activate_scheme_with_trigger("builtin-speaker", "tray")
+            .await
+            .unwrap();
+        assert_eq!(audio.set_calls.load(Ordering::SeqCst), 0);
+
+        // Switch to headset -> exactly 2 calls (Render + Capture)
+        let _ = ctrl
+            .activate_scheme_with_trigger("builtin-headset", "tray")
+            .await
+            .unwrap();
+        assert_eq!(audio.set_calls.load(Ordering::SeqCst), 2);
+
+        // Clicking headset again when already active -> 0 additional calls!
+        let _ = ctrl
+            .activate_scheme_with_trigger("builtin-headset", "ui")
+            .await
+            .unwrap();
+        assert_eq!(audio.set_calls.load(Ordering::SeqCst), 2);
     }
 }

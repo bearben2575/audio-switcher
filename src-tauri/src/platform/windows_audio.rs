@@ -5,8 +5,8 @@ use windows::core::{
     PWSTR,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_PropertyW, CM_Get_Parent, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL,
-    CR_BUFFER_SMALL, CR_SUCCESS,
+    CM_Get_Child, CM_Get_DevNode_PropertyW, CM_Get_Device_IDW, CM_Get_Parent, CM_Get_Sibling,
+    CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_BUFFER_SMALL, CR_SUCCESS,
 };
 use windows::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE};
 use windows::Win32::Foundation::{BOOL, LPARAM};
@@ -26,6 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG,
 };
 
+use crate::core::diagnostics::{
+    build_diagnostics_report, now_epoch_ms, AudioDiagnosticsReport, RawEndpointTopology,
+};
 use crate::core::model::{AudioDevice, AudioFlow, AudioSnapshot};
 use crate::platform::{sort_devices_default_first, AudioBackend, BackendEvent};
 
@@ -41,6 +44,18 @@ const PKEY_DEVICE_DESC: PROPERTYKEY = PROPERTYKEY {
 const DEVPKEY_DEVICE_HARDWARE_IDS: DEVPROPKEY = DEVPROPKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 3,
+};
+const DEVPKEY_DEVICE_DESC: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 2,
+};
+const DEVPKEY_DEVICE_FRIENDLY_NAME: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+const PKEY_AUDIO_ENGINE_DEVICE_FORMAT: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xf19f064d_082c_4e27_bc73_6882a1bb8e4c),
+    pid: 0,
 };
 
 #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
@@ -248,6 +263,273 @@ fn is_virtual_name(name: &str) -> bool {
         || name.contains("虚拟")
 }
 
+unsafe fn read_device_format(device: &IMMDevice) -> (Option<u32>, Option<u16>, Option<u16>) {
+    let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
+        return (None, None, None);
+    };
+    let Ok(mut pv) = store.GetValue(&PKEY_AUDIO_ENGINE_DEVICE_FORMAT) else {
+        return (None, None, None);
+    };
+
+    let mut sample_rate = None;
+    let mut channels = None;
+    let mut bits = None;
+
+    let raw = pv.as_raw();
+    // VT_BLOB == 65. IPropertyStore returns raw WAVEFORMATEX starting at byte 0.
+    if raw.Anonymous.Anonymous.vt == 65 {
+        let blob = raw.Anonymous.Anonymous.Anonymous.blob;
+        if !blob.pBlobData.is_null() && blob.cbSize >= 16 {
+            let bytes = std::slice::from_raw_parts(blob.pBlobData, blob.cbSize as usize);
+            let w_format_tag = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let ch = u16::from_le_bytes([bytes[2], bytes[3]]);
+            let sr = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            let mut bps = u16::from_le_bytes([bytes[14], bytes[15]]);
+            if w_format_tag == 0xFFFE && bytes.len() >= 22 {
+                let ext_size = u16::from_le_bytes([bytes[16], bytes[17]]);
+                let valid_bps = u16::from_le_bytes([bytes[18], bytes[19]]);
+                if ext_size >= 22 && valid_bps > 0 && (bps == 0 || valid_bps < bps) {
+                    bps = valid_bps;
+                }
+            }
+            if sr > 0 {
+                sample_rate = Some(sr);
+            }
+            if ch > 0 {
+                channels = Some(ch);
+            }
+            if bps > 0 {
+                bits = Some(bps);
+            }
+        }
+    }
+
+    let _ = PropVariantClear(&mut pv);
+    (sample_rate, channels, bits)
+}
+
+unsafe fn read_devnode_text(dev_inst: u32, key: &DEVPROPKEY) -> Option<String> {
+    let mut prop_type = DEVPROPTYPE::default();
+    let mut buf_size: u32 = 512;
+    let mut buf = vec![0u8; buf_size as usize];
+    let mut cr = CM_Get_DevNode_PropertyW(
+        dev_inst,
+        key,
+        &mut prop_type,
+        Some(buf.as_mut_ptr()),
+        &mut buf_size,
+        0,
+    );
+    if cr == CR_BUFFER_SMALL && buf_size > 0 {
+        buf.resize(buf_size as usize, 0);
+        cr = CM_Get_DevNode_PropertyW(
+            dev_inst,
+            key,
+            &mut prop_type,
+            Some(buf.as_mut_ptr()),
+            &mut buf_size,
+            0,
+        );
+    }
+    // DEVPROP_TYPE_STRING == 18
+    if cr != CR_SUCCESS || prop_type.0 != 18 || buf_size < 2 {
+        return None;
+    }
+    let u16_slice =
+        std::slice::from_raw_parts(buf.as_ptr() as *const u16, (buf_size as usize) / 2);
+    let text = String::from_utf16_lossy(u16_slice)
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+unsafe fn read_devnode_id(dev_inst: u32) -> Option<String> {
+    let mut buf = vec![0u16; 512];
+    if CM_Get_Device_IDW(dev_inst, &mut buf, 0) != CR_SUCCESS {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+unsafe fn count_direct_children(dev_inst: u32) -> usize {
+    let mut child: u32 = 0;
+    if CM_Get_Child(&mut child, dev_inst, 0) != CR_SUCCESS {
+        return 0;
+    }
+    let mut count = 1usize;
+    let mut current = child;
+    while count < 128 {
+        let mut sibling: u32 = 0;
+        if CM_Get_Sibling(&mut sibling, current, 0) != CR_SUCCESS {
+            break;
+        }
+        count += 1;
+        current = sibling;
+    }
+    count
+}
+
+fn desc_indicates_hub(text: Option<&str>) -> bool {
+    let Some(t) = text else {
+        return false;
+    };
+    let upper = t.to_ascii_uppercase();
+    upper.contains("HUB") || t.contains("集线器")
+}
+
+fn inspect_endpoint_topology(
+    endpoint_id: &str,
+    name: &str,
+    hardware_key: &str,
+    is_virtual: bool,
+) -> (String, Option<String>, Option<String>, bool, Option<usize>) {
+    if is_virtual {
+        return ("Virtual".into(), None, None, false, None);
+    }
+
+    let hw_upper = hardware_key.to_ascii_uppercase();
+    let name_upper = name.to_ascii_uppercase();
+
+    if hw_upper.contains("BTHENUM") || hw_upper.contains("BTHHFENUM") {
+        return ("Bluetooth".into(), None, None, false, None);
+    }
+
+    if (hw_upper.contains("HDAUDIO") || hw_upper.contains("INTELAUDIO"))
+        && (name_upper.contains("HDMI")
+            || name_upper.contains("DISPLAY")
+            || name_upper.contains("NVIDIA")
+            || name_upper.contains("AMD")
+            || name_upper.contains("MONITOR")
+            || name.contains("显示器"))
+    {
+        return ("HDMI/DP".into(), None, None, false, None);
+    }
+
+    let mut saw_usb = hw_upper.starts_with("USB\\");
+    let dev_path: Vec<u16> = format!("SWD\\MMDEVAPI\\{endpoint_id}\0")
+        .encode_utf16()
+        .collect();
+
+    unsafe {
+        let mut cur: u32 = 0;
+        if CM_Locate_DevNodeW(&mut cur, PCWSTR(dev_path.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
+            == CR_SUCCESS
+        {
+            for _ in 0..6 {
+                let mut parent: u32 = 0;
+                if CM_Get_Parent(&mut parent, cur, 0) != CR_SUCCESS {
+                    break;
+                }
+                cur = parent;
+
+                let Some(id) = read_devnode_id(cur) else {
+                    continue;
+                };
+                let id_upper = id.to_ascii_uppercase();
+                if id_upper.starts_with("USB\\") {
+                    saw_usb = true;
+                }
+
+                let friendly = read_devnode_text(cur, &DEVPKEY_DEVICE_FRIENDLY_NAME);
+                let desc = read_devnode_text(cur, &DEVPKEY_DEVICE_DESC);
+                let label = friendly.clone().or_else(|| desc.clone());
+
+                if id_upper.contains("ROOT_HUB") {
+                    return (
+                        "USB".into(),
+                        Some(id),
+                        label.or_else(|| Some("USB Root Hub".into())),
+                        false,
+                        Some(count_direct_children(cur)),
+                    );
+                }
+
+                if id_upper.starts_with("USB\\")
+                    && !id_upper.contains("&MI_")
+                    && (desc_indicates_hub(desc.as_deref())
+                        || desc_indicates_hub(friendly.as_deref()))
+                {
+                    return (
+                        "USB".into(),
+                        Some(id),
+                        label.or_else(|| Some("USB Hub".into())),
+                        true,
+                        Some(count_direct_children(cur)),
+                    );
+                }
+            }
+        }
+    }
+
+    if saw_usb {
+        ("USB".into(), None, None, false, None)
+    } else if hw_upper.contains("HDAUDIO") || hw_upper.contains("INTELAUDIO") {
+        ("Built-in".into(), None, None, false, None)
+    } else {
+        ("Unknown".into(), None, None, false, None)
+    }
+}
+
+unsafe fn collect_flow_topology(
+    enumerator: &IMMDeviceEnumerator,
+    data_flow: EDataFlow,
+    flow: AudioFlow,
+    out: &mut Vec<RawEndpointTopology>,
+) -> Result<(), String> {
+    let default_id = get_default_id(enumerator, data_flow, eConsole);
+    let collection: IMMDeviceCollection = enumerator
+        .EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE)
+        .map_err(|e| format!("EnumAudioEndpoints failed: {e}"))?;
+    let count = collection
+        .GetCount()
+        .map_err(|e| format!("IMMDeviceCollection::GetCount failed: {e}"))?;
+
+    for i in 0..count {
+        let Ok(dev) = collection.Item(i) else {
+            continue;
+        };
+        let Ok(id_ptr) = dev.GetId() else {
+            continue;
+        };
+        let id = pwstr_to_string_and_free(id_ptr);
+        if id.is_empty() {
+            continue;
+        }
+        let name = read_device_name(&dev);
+        let (hardware_key, is_virtual) = query_parent_hardware_key(&id, &name);
+        let (sample_rate_hz, channels, bits_per_sample) = read_device_format(&dev);
+        let (bus_type, parent_hub_id, parent_hub_name, is_behind_hub, hub_device_count) =
+            inspect_endpoint_topology(&id, &name, &hardware_key, is_virtual);
+        let is_default = default_id.as_deref() == Some(id.as_str());
+
+        out.push(RawEndpointTopology {
+            name,
+            flow,
+            hardware_key,
+            is_default,
+            is_virtual,
+            bus_type,
+            parent_hub_id,
+            parent_hub_name,
+            is_behind_hub,
+            hub_device_count,
+            sample_rate_hz,
+            channels,
+            bits_per_sample,
+        });
+    }
+    Ok(())
+}
+
 unsafe fn get_default_id(
     enumerator: &IMMDeviceEnumerator,
     flow: EDataFlow,
@@ -392,6 +674,25 @@ impl AudioBackend for WindowsAudioBackend {
                 .map_err(|e| format!("SetMute failed: {e}"))
         }
     }
+
+    fn collect_port_diagnostics(&self) -> Result<AudioDiagnosticsReport, String> {
+        ensure_com_init();
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator) failed: {e}"))?;
+            let mut raw = Vec::new();
+            collect_flow_topology(&enumerator, eRender, AudioFlow::Render, &mut raw)?;
+            collect_flow_topology(&enumerator, eCapture, AudioFlow::Capture, &mut raw)?;
+            Ok(build_diagnostics_report(
+                "windows",
+                true,
+                now_epoch_ms(),
+                raw,
+                None,
+            ))
+        }
+    }
 }
 
 #[implement(IMMNotificationClient)]
@@ -402,29 +703,62 @@ struct EndpointCallback {
 impl IMMNotificationClient_Impl for EndpointCallback_Impl {
     fn OnDeviceStateChanged(
         &self,
-        _pwstrdeviceid: &PCWSTR,
-        _dwnewstate: DEVICE_STATE,
+        pwstrdeviceid: &PCWSTR,
+        dwnewstate: DEVICE_STATE,
     ) -> windows::core::Result<()> {
+        let id = if !pwstrdeviceid.is_null() {
+            unsafe { pwstrdeviceid.to_string().unwrap_or_default() }
+        } else {
+            String::new()
+        };
+        crate::core::logger::log_line(
+            "WIN_MMDEV",
+            &format!("OnDeviceStateChanged id={id} state={}", dwnewstate.0),
+        );
         let _ = self.tx.send(BackendEvent::AudioDevicesChanged);
         Ok(())
     }
 
-    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+    fn OnDeviceAdded(&self, pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        let id = if !pwstrdeviceid.is_null() {
+            unsafe { pwstrdeviceid.to_string().unwrap_or_default() }
+        } else {
+            String::new()
+        };
+        crate::core::logger::log_line("WIN_MMDEV", &format!("OnDeviceAdded id={id}"));
         let _ = self.tx.send(BackendEvent::AudioDevicesChanged);
         Ok(())
     }
 
-    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+    fn OnDeviceRemoved(&self, pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        let id = if !pwstrdeviceid.is_null() {
+            unsafe { pwstrdeviceid.to_string().unwrap_or_default() }
+        } else {
+            String::new()
+        };
+        crate::core::logger::log_line("WIN_MMDEV", &format!("OnDeviceRemoved id={id}"));
         let _ = self.tx.send(BackendEvent::AudioDevicesChanged);
         Ok(())
     }
 
     fn OnDefaultDeviceChanged(
         &self,
-        _flow: EDataFlow,
-        _role: ERole,
-        _pwstrdefaultdeviceid: &PCWSTR,
+        flow: EDataFlow,
+        role: ERole,
+        pwstrdefaultdeviceid: &PCWSTR,
     ) -> windows::core::Result<()> {
+        let id = if !pwstrdefaultdeviceid.is_null() {
+            unsafe { pwstrdefaultdeviceid.to_string().unwrap_or_default() }
+        } else {
+            String::new()
+        };
+        crate::core::logger::log_line(
+            "WIN_MMDEV",
+            &format!(
+                "OnDefaultDeviceChanged flow={} role={} id={id}",
+                flow.0, role.0
+            ),
+        );
         let _ = self.tx.send(BackendEvent::AudioDevicesChanged);
         Ok(())
     }
@@ -515,5 +849,36 @@ mod tests {
         let proc_obs = WindowsProcessObserver::new();
         let procs = proc_obs.list_for_picker();
         assert!(!procs.is_empty(), "expected running processes");
+
+        let report = backend
+            .collect_port_diagnostics()
+            .expect("collect_port_diagnostics must succeed on Windows");
+        assert!(report.supported);
+        assert_eq!(report.platform, "windows");
+        println!(
+            "DIAG_REPORT severity={:?} summary={}",
+            report.overall_severity, report.summary
+        );
+        for d in &report.devices {
+            println!(
+                "  DEV [{}] default={} virt={} bus={} hub={:?} behind={} cnt={:?} fmt={:?}Hz/{:?}ch/{:?}bit level={:?} name={} issues={:?}",
+                if d.flow == AudioFlow::Render { "OUT" } else { "IN" },
+                d.is_default,
+                d.is_virtual,
+                d.bus_type,
+                d.parent_hub_id,
+                d.is_behind_hub,
+                d.hub_device_count,
+                d.sample_rate_hz,
+                d.channels,
+                d.bits_per_sample,
+                d.issue_level,
+                d.name,
+                d.issues
+            );
+        }
+        for t in &report.tips {
+            println!("  TIP: {t}");
+        }
     }
 }

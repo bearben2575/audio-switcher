@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::core::arbiter::SwitchToSceneResult;
 use crate::core::controller::{AppController, EvalEffect, EvalReason};
+use crate::core::diagnostics::AudioDiagnosticsReport;
 use crate::core::model::{AppSettings, AppStatePayload, AudioFlow, ProcessInfo, SceneRule, Scheme};
 use crate::core::store::config_dir_path;
 use crate::core::updater::{self, UpdateInfo};
@@ -141,6 +142,13 @@ async fn get_app_state(state: State<'_, ManagedController>) -> Result<AppStatePa
 }
 
 #[tauri::command]
+async fn run_port_diagnostics(
+    state: State<'_, ManagedController>,
+) -> Result<AudioDiagnosticsReport, String> {
+    state.0.run_port_diagnostics().await
+}
+
+#[tauri::command]
 async fn list_running_processes(
     state: State<'_, ManagedController>,
 ) -> Result<Vec<ProcessInfo>, String> {
@@ -187,7 +195,10 @@ async fn activate_scheme(
     state: State<'_, ManagedController>,
     scheme_id: String,
 ) -> Result<AppStatePayload, String> {
-    let effect = state.0.activate_scheme(&scheme_id).await?;
+    let effect = state
+        .0
+        .activate_scheme_with_trigger(&scheme_id, "ui")
+        .await?;
     Ok(publish_effect(&app, effect, true))
 }
 
@@ -284,7 +295,7 @@ async fn import_config_file(
 
 #[tauri::command]
 fn get_app_version() -> String {
-    updater::CURRENT_VERSION.to_string()
+    updater::DISPLAY_VERSION.to_string()
 }
 
 #[tauri::command]
@@ -557,7 +568,7 @@ pub fn run() {
             } else if let Some(scheme_id) = id.strip_prefix("scheme:") {
                 let scheme_id = scheme_id.to_string();
                 tauri::async_runtime::spawn(async move {
-                    if let Ok(effect) = ctrl.activate_scheme(&scheme_id).await {
+                    if let Ok(effect) = ctrl.activate_scheme_with_trigger(&scheme_id, "tray").await {
                         let _ = publish_effect(&app_handle, effect, true);
                     }
                 });
@@ -587,6 +598,14 @@ pub fn run() {
 
             let controller = Arc::new(AppController::new(audio_backend, proc_observer));
             let updater_mgr = Arc::new(UpdateManager::new());
+            crate::core::logger::log_line(
+                "APP",
+                &format!(
+                    "startup version={} install={:?} minimized={start_minimized}",
+                    updater::DISPLAY_VERSION,
+                    updater::detect_install_kind()
+                ),
+            );
             app.manage(ManagedController(Arc::clone(&controller)));
             app.manage(ManagedUpdater(Arc::clone(&updater_mgr)));
 
@@ -610,6 +629,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_state,
+            run_port_diagnostics,
             list_running_processes,
             select_device,
             set_device_volume,
